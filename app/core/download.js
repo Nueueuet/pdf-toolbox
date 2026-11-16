@@ -10,15 +10,37 @@ function toBlob(data, type = 'application/pdf') {
   return new Blob([data], { type });
 }
 
+/** Starting a download is not saving it: wait for Chrome's completed state. */
+export function waitForDownload(id, downloads = chrome.downloads) {
+  return new Promise((resolve, reject) => {
+    const finish = error => {
+      downloads.onChanged.removeListener(changed);
+      error ? reject(error) : resolve();
+    };
+    const state = (value, error) => {
+      if (value === 'complete') finish();
+      else if (value === 'interrupted') finish(new Error(error || 'Download interrupted or cancelled.'));
+    };
+    const changed = delta => {
+      if (delta.id === id) state(delta.state?.current, delta.error?.current);
+    };
+    downloads.onChanged.addListener(changed);
+    // The download may already have completed before the listener was attached.
+    downloads.search({ id }).then(items => {
+      if (!items.length) finish(new Error('The download could not be found.'));
+      else state(items[0].state, items[0].error);
+    }).catch(finish);
+  });
+}
+
 export async function saveFile(data, filename, { type, saveAs = false } = {}) {
   const blob = toBlob(data, type);
   const url = URL.createObjectURL(blob);
   try {
     if (IN_EXTENSION && chrome.downloads?.download) {
-      await chrome.downloads.download({ url, filename: sanitizeName(filename), saveAs });
-      // The download reads the blob asynchronously, so the URL has to outlive
-      // this call. A minute is far more than any local write needs.
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const id = await chrome.downloads.download({ url, filename: sanitizeName(filename), saveAs });
+      await waitForDownload(id);
+      URL.revokeObjectURL(url);
       return;
     }
     const a = document.createElement('a');

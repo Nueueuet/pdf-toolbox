@@ -44,7 +44,19 @@ export function modal({ title, render, width = 420, dismissable = true }) {
     host.appendChild(backdrop);
     requestAnimationFrame(() => {
       backdrop.classList.add('is-in');
-      dialog.querySelector('input, button, select, textarea')?.focus();
+      /*
+       * The first thing to fill in, not the first thing in the dialog.
+       *
+       * Asked for anything in the whole dialog, the browser answers with the
+       * close cross in the header, because that comes first in the document. So
+       * a dialog opened to type a page range into put the caret on × instead:
+       * the typing went nowhere, and the first space or Enter pressed the cross
+       * and shut the dialog. It looked as though typing dismissed it.
+       */
+      const body = dialog.querySelector('.modal__body');
+      const field = body.querySelector('input, select, textarea');
+      (field ?? body.querySelector('button') ?? dialog.querySelector('button'))?.focus();
+      field?.select?.();
     });
   });
 }

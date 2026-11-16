@@ -59,6 +59,7 @@ export function makeInk(points, style = {}) {
     color: style.color ?? '#111827',
     width: style.width ?? 2,
     opacity: style.opacity ?? 1,
+    blendMode: style.blendMode === 'Multiply' ? 'Multiply' : 'Normal',
     ...inkBounds(clean),
   });
 }
@@ -156,17 +157,6 @@ export function applyMark(marks, start, end, color, text) {
   }
   if (color) kept.push({ start, end, color });
   return normalizeMarks(kept, text);
-}
-
-/** Shifts ranges so they still cover the same words after an edit. */
-export function shiftMarks(marks, at, removed, inserted, text) {
-  const delta = inserted - removed;
-  const moved = (marks ?? []).map((mark) => {
-    const start = mark.start >= at + removed ? mark.start + delta : mark.start > at ? at : mark.start;
-    const end = mark.end >= at + removed ? mark.end + delta : mark.end > at ? at + inserted : mark.end;
-    return { ...mark, start, end };
-  });
-  return normalizeMarks(moved, text);
 }
 
 /** Approximate ascent as a fraction of font size; good enough for box placement. */
@@ -339,6 +329,7 @@ function drawInkOnCanvas(ctx, annot, winW, winH, scale) {
   if (points.length === 0) return;
 
   ctx.save();
+  ctx.globalCompositeOperation = annot.blendMode === 'Multiply' ? 'multiply' : 'source-over';
   ctx.globalAlpha = annot.opacity ?? 1;
   ctx.scale(scale, scale);
   ctx.strokeStyle = annot.color;

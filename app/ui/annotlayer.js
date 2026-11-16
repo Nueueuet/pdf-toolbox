@@ -10,6 +10,7 @@
  * Everything inside is positioned in percentages of the whole page, so the layer
  * is correct at any scale without being told about zoom at all.
  */
+import { eraseInkGesture } from '../core/ink-erase.js';
 import { h, icon } from '../util/dom.js';
 import { fillDateWithMarks, hasDate, rawOffset } from '../core/counter.js';
 import { cssFamilyFor } from '../core/fonts.js';
@@ -33,8 +34,9 @@ export class AnnotationLayer {
    * @param {() => {width: number, height: number}} options.pageBox the page's
    *   size on screen, used to turn a drag in pixels into a fraction of the page
    */
-  constructor({ el, handlers, pageBox }) {
+  constructor({ el, handlers, pageBox, inkBackdrop }) {
     this.el = el;
+    this.inkBackdrop = inkBackdrop;
     this.handlers = handlers;
     this.pageBox = pageBox;
     this.page = null;
@@ -77,7 +79,9 @@ export class AnnotationLayer {
   }
 
   draw() {
+    this.cancelGesture?.();
     this.el.replaceChildren();
+    this.inkBackdrop?.replaceChildren();
     if (!this.page) return;
 
     if (this.mode === 'crop') {
@@ -85,15 +89,16 @@ export class AnnotationLayer {
       return;
     }
 
-    // Pen strokes go under the text boxes, in one drawing surface: a page has
-    // one layer of ink on it, however many strokes were made.
-    const strokes = this.annots.filter((a) => a.role === 'ink');
-    if (strokes.length || this.mode === 'ink') this.el.appendChild(this.inkSurface(strokes));
-
-    for (const annot of this.annots) {
-      if (annot.role === 'ink') continue;
-      this.el.appendChild(this.annotBox(annot));
-    }
+    const strokes = this.annots.filter(a => a.role === 'ink');
+    if (this.inkBackdrop) this.inkBackdrop.replaceChildren(this.inkSurface(strokes.filter(a => a.blendMode === 'Multiply'), false));
+    // Preserve annotation order, matching canvas/PDF export, including opaque covers.
+    this.annots.forEach((annot, i) => {
+      const item = annot.role === 'ink' ? this.inkSurface([annot], false) : this.annotBox(annot);
+      item.style.zIndex = String(i + 1);
+      if (annot.role === 'ink' && annot.blendMode === 'Multiply' && this.inkBackdrop) item.style.opacity = '0';
+      this.el.appendChild(item);
+    });
+    if (this.mode === 'ink') this.el.appendChild(this.inkSurface([]));
   }
 
   // -------------------------------------------------------------------- ink
@@ -101,20 +106,25 @@ export class AnnotationLayer {
   /**
    * The page's strokes, and — while the pen is out — the means of adding more.
    *
-   * Drawn as one SVG in the page's own points, so a stroke is a real curve at
+   * Drawn in SVG in the page's own points, so a stroke is a real curve at
    * any zoom rather than a picture of one, and a 2-point nib stays 2 points on
    * the page whatever the screen is doing.
    */
-  inkSurface(strokes) {
+  inkSurface(strokes, interactive = true) {
     const { w, h } = pageSize(this.page);
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('class', 'inklayer');
     svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
     svg.setAttribute('preserveAspectRatio', 'none');
 
-    for (const annot of strokes) svg.appendChild(inkPath(annot, w, h));
+    for (const annot of strokes) {
+      const path = inkPath(annot, w, h);
+      // Keep an invisible hit target for the eraser in the interactive layer.
+      if (interactive && this.inkBackdrop && annot.blendMode === 'Multiply') path.style.opacity = '0';
+      svg.appendChild(path);
+    }
 
-    if (this.mode === 'ink') {
+    if (interactive && this.mode === 'ink') {
       svg.classList.add('is-drawing');
       this.wireInk(svg, w, h);
     }
@@ -139,47 +149,65 @@ export class AnnotationLayer {
       };
     };
 
-    let points = null;
-    let live = null;
-
-    svg.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0) return;
-      event.preventDefault();
-      event.stopPropagation();
-
-      if (this.inkStyle.erase) {
-        const hit = event.target.closest?.('.inkstroke');
-        if (hit) this.handlers.onEraseInk?.(hit.dataset.id);
-        return;
-      }
-
-      svg.setPointerCapture(event.pointerId);
-      points = [at(event)];
-      live = document.createElementNS(SVG_NS, 'path');
-      live.setAttribute('class', 'inkstroke is-live');
-      styleInk(live, this.inkStyle);
-      svg.appendChild(live);
-      live.setAttribute('d', inkPathData(points, w, h));
-    });
-
-    svg.addEventListener('pointermove', (event) => {
-      if (!points) return;
-      event.preventDefault();
-      points.push(at(event));
-      live.setAttribute('d', inkPathData(points, w, h));
-    });
-
-    const finish = (event) => {
-      if (!points) return;
-      const made = points;
-      points = null;
-      live?.remove();
-      live = null;
-      svg.releasePointerCapture?.(event.pointerId);
-      this.handlers.onInk?.(made, { ...this.inkStyle });
+    let points = null, live = null, pointer = null, style, holdTimer, straight = false, holdAt;
+    const preview = () => {
+      if (!points || !style.erase) return;
+      const result = eraseInkGesture(this.page, points, style) ?? this.annots;
+      svg.replaceChildren();
+      for (const node of this.el.querySelectorAll('.inkstroke')) if (!svg.contains(node)) node.style.visibility = 'hidden';
+      for (const node of this.inkBackdrop?.querySelectorAll('.inkstroke') ?? []) node.style.visibility = 'hidden';
+      for (const annot of result) if (annot.role === 'ink') svg.appendChild(inkPath(annot,w,h));
     };
-    svg.addEventListener('pointerup', finish);
-    svg.addEventListener('pointercancel', finish);
+    const armHold = () => {
+      clearTimeout(holdTimer);
+      holdAt = points.at(-1);
+      if (style.erase || straight || points.length < 2) return;
+      holdTimer = setTimeout(() => {
+        if (!points || !svg.isConnected || this.mode !== 'ink') return;
+        const first=points[0], last=points.at(-1);
+        if (Math.hypot((last.x-first.x)*w,(last.y-first.y)*h)<8) return;
+        straight=true; points=[first,last];
+        live.setAttribute('d',inkPathData(points,w,h));
+      },650);
+    };
+    const cleanup = () => {
+      clearTimeout(holdTimer);
+      if(pointer!=null && svg.hasPointerCapture?.(pointer)) svg.releasePointerCapture(pointer);
+      pointer=null; points=null; live?.remove(); live=null;
+      for(const node of this.el.querySelectorAll('.inkstroke')) node.style.visibility='';
+      for(const node of this.inkBackdrop?.querySelectorAll('.inkstroke') ?? []) node.style.visibility='';
+      if(style?.erase) svg.replaceChildren();
+    };
+    this.cancelGesture = cleanup;
+    svg.addEventListener('pointerdown', event => {
+      if(event.button!==0 || points) return;
+      event.preventDefault(); event.stopPropagation();
+      pointer=event.pointerId; style={...this.inkStyle}; points=[at(event)]; straight=false;
+      svg.setPointerCapture(pointer);
+      if(style.erase) { preview(); return; }
+      live=document.createElementNS(SVG_NS,'path'); live.setAttribute('class','inkstroke is-live'); styleInk(live,style);
+      const host=style.blendMode==='Multiply' && this.inkBackdrop ? this.inkBackdrop.querySelector('svg') : svg;
+      host.appendChild(live); live.setAttribute('d',inkPathData(points,w,h));
+      armHold();
+    });
+    svg.addEventListener('pointermove', event => {
+      if(!points || event.pointerId!==pointer) return;
+      event.preventDefault();
+      const point=at(event);
+      if(straight) points=[points[0],point]; else points.push(point);
+      if(style.erase) {preview();return;}
+      live.setAttribute('d',inkPathData(points,w,h));
+      if(!holdAt || Math.hypot((point.x-holdAt.x)*w,(point.y-holdAt.y)*h)>1.5 || !holdTimer) armHold();
+    });
+    svg.addEventListener('pointerup',event=>{
+      if(!points || event.pointerId!==pointer) return;
+      const point=at(event);
+      if(straight) points=[points[0],point]; else points.push(point);
+      const made=points, used=style; cleanup();
+      if(used.erase) this.handlers.onEraseGesture?.(made,used); else this.handlers.onInk?.(made,used);
+    });
+    svg.addEventListener('pointercancel',cleanup);
+    svg.addEventListener('lostpointercapture',()=>{if(points) cleanup();});
   }
 
   // ------------------------------------------------------------- text boxes
@@ -237,7 +265,7 @@ export class AnnotationLayer {
     let editedFrom = null;
 
     text.addEventListener('focus', () => {
-      editedFrom = { text: annot.text, marks: annot.marks.map((m) => ({ ...m })) };
+      editedFrom = { text: annot.text, marks: annot.marks.map((m) => ({ ...m })), w: annot.w, h: annot.h };
       this.showMarkFor(annot, text);
     });
 
@@ -245,6 +273,7 @@ export class AnnotationLayer {
       const read = readMarkedText(text);
       annot.text = read.text;
       annot.marks = read.marks;
+      if (annot.autoSize) this.fitTextBox(annot, box);
       this.handlers.onChange({ structural: false });
     });
 
@@ -260,13 +289,25 @@ export class AnnotationLayer {
         return;
       }
       // Rewind, then commit forward, so the history entry has a proper "before".
-      const after = { text: annot.text, marks: annot.marks };
+      const after = { text: annot.text, marks: annot.marks, w: annot.w, h: annot.h };
       annot.text = before.text;
       annot.marks = before.marks;
+      annot.w = before.w; annot.h = before.h;
       this.handlers.onCommitText?.(annot, after);
     });
 
     return box;
+  }
+
+  fitTextBox(annot, box) {
+    const {w,h}=pageSize(this.page);
+    const context=document.createElement('canvas').getContext('2d');
+    context.font=(annot.italic?'italic ':'')+(annot.bold?'bold ':'')+annot.size+'px '+cssFamilyFor(annot.family);
+    const longest=Math.max(2,...String(annot.text).split('\n').map(line=>context.measureText(line).width));
+    annot.w=Math.min(Math.max(.02,(longest+2)/w),Math.max(.02,1-annot.x));
+    this.styleBox(box,annot);
+    annot.h=Math.max(annot.size*(annot.lineSpacing??1.25),box.querySelector('.abox__text').scrollHeight)/h;
+    this.styleBox(box,annot);
   }
 
   /**
@@ -340,6 +381,15 @@ export class AnnotationLayer {
     if (selection) restoreSelection(text, selection);
   }
 
+  previewBox(annot) {
+    const text = h('span.abox__text');
+    renderMarkedText(text, annot);
+    const box = h('div.abox.ghost', { 'aria-hidden': 'true' }, h('div.abox__inner', text));
+    this.styleBox(box, annot);
+    box.style.opacity = String((annot.opacity ?? 1) * .65);
+    return box;
+  }
+
   styleBox(box, annot) {
     // Sizes are in page points, not screen pixels: the whole layer is scaled by
     // a CSS transform, so multiplying here as well would scale everything twice.
@@ -381,12 +431,14 @@ export class AnnotationLayer {
     // Never rewrite the text while the caret is in it — that would collapse the
     // selection mid-edit.
     if (document.activeElement !== text) renderMarkedText(text, annot);
+    if (annot.autoSize) this.fitTextBox(annot, box);
   }
 
   onBoxPointerDown(event, annot, box) {
     this.select(annot.id);
 
     const dir = event.target.dataset?.dir;
+    if (dir) annot.autoSize = false;
     // The middle of a box belongs to the text: a press there places the caret or
     // starts a selection. Only the band around the border, and the handles, move
     // or resize the box.
@@ -692,7 +744,11 @@ function restoreSelection(root, { start, end }) {
 
   const from = locate(start);
   const to = locate(end);
-  if (!from || !to) return;
+  if (!from || !to) {
+    const range = document.createRange(); range.selectNodeContents(root); range.collapse(false);
+    const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+    return;
+  }
 
   const range = document.createRange();
   range.setStart(from.node, from.offset);
@@ -715,6 +771,7 @@ function inkPath(annot, w, h) {
 }
 
 function styleInk(path, style) {
+  path.style.mixBlendMode = style.blendMode === 'Multiply' ? 'multiply' : 'normal';
   path.setAttribute('fill', 'none');
   path.setAttribute('stroke', style.color ?? '#111827');
   path.setAttribute('stroke-width', String(style.width ?? 2));

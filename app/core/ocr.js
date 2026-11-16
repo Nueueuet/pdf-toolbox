@@ -6,7 +6,7 @@
  * searchable PDF works: the page looks untouched, but the text can be selected
  * and copied — including after saving.
  *
- * The engine is optional (`npm run vendor:ocr`), because it is 32 MB of runtime
+ * The engine is optional (`npm run vendor:ocr`), because it is some 190 MB of runtime
  * and model weights that most users of a PDF editor will never need.
  */
 import { assetUrl } from './paths.js';
@@ -29,23 +29,6 @@ function loadManifest() {
 /** Cheap probe so the tool can explain itself without downloading anything. */
 export async function ocrAvailable() {
   return Boolean(await loadManifest());
-}
-
-/**
- * Asks the browser directly whether it will compile WebAssembly here.
- *
- * Worth testing rather than assuming: a content security policy problem shows up
- * deep inside the engine as an error about `wasm-eval`, minutes into a job, and
- * says nothing about which of the several possible causes applies. Eight bytes
- * is a complete, empty, valid module — enough to find out in a microsecond.
- */
-export function wasmAllowed() {
-  try {
-    const empty = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-    return { ok: Boolean(new WebAssembly.Module(empty)), error: null };
-  } catch (err) {
-    return { ok: false, error: String(err?.message ?? err) };
-  }
 }
 
 export async function ocrInfo() {
@@ -164,21 +147,35 @@ export async function loadEngine(onProgress) {
     // Fetched here and handed over: a sandboxed page has an opaque origin and
     // cannot reliably request the extension's own files.
     const grab = (relative) => fetch(assetUrl(relative)).then((r) => r.arrayBuffer());
-    const [detection, recognition, dictionary] = await Promise.all([
-      grab(manifest.detection),
-      grab(manifest.recognition),
-      grab(manifest.dictionary),
-    ]);
+    const start = async (set, gpu) => {
+      const [detection, recognition, dictionary] = await Promise.all([
+        grab(set.detection),
+        grab(set.recognition),
+        grab(set.dictionary),
+      ]);
+      await link.send('init', {
+        detection,
+        recognition,
+        dictionary,
+        wasmPath: assetUrl(manifest.wasmPath),
+        gpu,
+      }, [detection, recognition, dictionary]);
+    };
 
-    await link.send('init', {
-      detection,
-      recognition,
-      dictionary,
-      wasmPath: assetUrl(manifest.wasmPath),
-    }, [detection, recognition, dictionary]);
+    // The large model where a graphics card can carry it; the small one on the
+    // processor, where the large one takes minutes a page.
+    let backend = (await link.send('gpu')) ? 'GPU' : 'CPU';
+    if (backend === 'GPU') {
+      await start(manifest.gpu, true).catch((err) => {
+        console.warn('OCR on the graphics card failed, using the processor', err);
+        backend = 'CPU';
+      });
+    }
+    if (backend === 'CPU') await start(manifest.cpu, false);
+    const model = (backend === 'GPU' ? manifest.gpu : manifest.cpu).model;
 
     onProgress?.(1, 'Ready');
-    return { link, manifest };
+    return { link, manifest, backend, model };
   })().catch((err) => {
     enginePromise = null; // let a later attempt try again
     throw translateEngineError(err);
@@ -208,6 +205,9 @@ export async function recognizeCanvas(canvas) {
  * print, low enough that a full page is not a 35 MB bitmap.
  */
 export const OCR_DPI = 200;
+
+/** The margin recognition leaves around a word's ink, as a fraction of its box height. */
+export const OCR_MARGIN = 0.12;
 
 /**
  * Recognises one page, but only the parts of it that are not already selectable
@@ -239,7 +239,10 @@ export async function ocrPage(ws, page, { onProgress, signal } = {}) {
   throwIfAborted(signal);
 
   const words = [];
-  const regions = analysis.regions;
+  // A page with no text of its own is read whole. Cutting it into its patches
+  // of ink is only for keeping away from existing text; on a pure scan it just
+  // drops whatever is too small to be a patch ("Fax", a page number).
+  const regions = analysis.verdict === 'none' ? [{ x: 0, y: 0, w: 1, h: 1 }] : analysis.regions;
   for (const [index, region] of regions.entries()) {
     throwIfAborted(signal);
 
@@ -282,14 +285,4 @@ function throwIfAborted(signal) {
     error.name = 'AbortError';
     throw error;
   }
-}
-
-/** Frees the model sessions. The engine reloads on next use. */
-export async function releaseEngine() {
-  if (!enginePromise) return;
-  try {
-    const { link } = await enginePromise;
-    link.destroy();
-  } catch {}
-  enginePromise = null;
 }

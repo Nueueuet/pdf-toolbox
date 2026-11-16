@@ -14,11 +14,17 @@ import { makeMapper, totalQuarter } from '../core/geometry.js';
 import { numberPrompt } from './modal.js';
 import { contextMenu } from './menu.js';
 import { ocrStatusOf, OCR_STATUS_LABEL } from '../tools/ocr.js';
-import { appendOcrText, sortIntoReadingOrder, textLayerBox } from './ocrlayer.js';
+import { appendOcrText, fitTextWidths, sortIntoReadingOrder, textLayerBox } from './ocrlayer.js';
 import { wireTextSelection } from './textselect.js';
 import { TextLayer } from '../../vendor/pdf.mjs';
 
 const THUMB_CONCURRENCY = 3;
+
+/** How near an edge a dragged card has to come before the list starts moving. */
+const DRAG_SCROLL_BAND = 80;
+
+/** The fastest the list moves, in pixels per frame — about a screen a second. */
+const DRAG_SCROLL_SPEED = 18;
 
 export class PageGrid {
   /**
@@ -42,7 +48,10 @@ export class PageGrid {
     root.addEventListener('click', (event) => {
       if (event.target === root || event.target.classList.contains('grid__cards')) this.clearSelection();
     });
-    ws.on('cuts', () => this.syncCutMarks());
+    ws.on('cuts', () => this.view === 'files' ? this.render() : this.syncCutMarks());
+
+    // Carrying a card past the edge of a long list has to move the list.
+    this.wireDragScroll();
 
     // Copying text from a thumbnail selects the same way it does on a page.
     this.unwireSelection = wireTextSelection(root);
@@ -81,7 +90,7 @@ export class PageGrid {
   }
 
   setZoom(zoom) {
-    this.zoom = Math.min(1.5, Math.max(0.12, zoom));
+    this.zoom = Math.min(1.5, Math.max(0.1, zoom));
     this.root.style.setProperty('--thumb-width', `${Math.round(this.zoom * 620)}px`);
     this.render();
   }
@@ -190,14 +199,16 @@ export class PageGrid {
     for (const card of this.root.querySelectorAll('.pcard')) {
       card.classList.toggle('is-selected', this.ws.selection.has(card.dataset.id));
     }
+    const groups = new Map(this.ws.fileGroups().map((g) => [g.id, g]));
     for (const card of this.root.querySelectorAll('.filecard')) {
-      const pages = this.ws.pages.filter((p) => p.srcId === card.dataset.src);
+      const pages = groups.get(card.dataset.group)?.pages ?? [];
       card.classList.toggle('is-selected', pages.length > 0 && pages.every((p) => this.ws.selection.has(p.id)));
     }
   }
 
   render() {
     const scroll = this.root.scrollTop;
+    this.shellSizes.disconnect();
     clear(this.root);
     this.queue.length = 0;
 
@@ -213,9 +224,75 @@ export class PageGrid {
     // the toolbar, so the slot after the last page offers it in place.
     cards.appendChild(this.addCard());
     this.root.appendChild(cards);
+    this.syncSelection();
 
     this.root.scrollTop = scroll;
     if (this.view === 'pages') this.syncCutMarks();
+    this.pump();
+  }
+
+  /**
+   * Brings the grid in line with the pages without building it again.
+   *
+   * Removing one page of ninety used to throw the whole grid away and build it
+   * back: ninety cards, ninety thumbnails copied out of the cache, and ninety
+   * text layers read out of the document again — all for the one page that
+   * went. The cards still in the document are now kept exactly as they are,
+   * and only what came, went or changed is drawn.
+   *
+   * What a card shows that its neighbours can change is its number, so that is
+   * updated in place. Whether its picture is still right is decided by the same
+   * signature the thumbnail cache is keyed on, which covers turning, cropping,
+   * mirroring, marks and the zoom.
+   */
+  sync() {
+    const cards = this.root.querySelector('.grid__cards');
+    // Nothing to bring in line yet, or a view that is not a list of pages.
+    if (!cards || this.view !== 'pages' || this.ws.pages.length === 0) {
+      this.render();
+      return;
+    }
+
+    const existing = new Map();
+    for (const el of cards.querySelectorAll(':scope > .pcard')) existing.set(el.dataset.id, el);
+
+    const order = [];
+    for (const [index, page] of this.ws.pages.entries()) {
+      const found = existing.get(page.id);
+      if (!found) {
+        order.push(this.card(page, index));
+        continue;
+      }
+      existing.delete(page.id);
+      found.dataset.index = String(index);
+      const badge = found.querySelector('.pcard__badge');
+      if (badge) badge.textContent = String(index + 1);
+      const label = found.querySelector('.pcard__label');
+      if (label) label.textContent = page.meta?.note ?? '';
+
+      const shell = found.querySelector('.pcard__shell');
+      if (shell && shell.dataset.sig !== this.signatureOf(page)) {
+        const { w, h: ph } = pageSize(page);
+        shell.style.aspectRatio = `${w} / ${ph}`;
+        this.queue.push({ page, shell });
+      }
+      order.push(found);
+    }
+
+    // Whatever is left over has gone from the document.
+    for (const el of existing.values()) {
+      const shell = el.querySelector('.pcard__shell');
+      if (shell) this.shellSizes.unobserve(shell);
+      el.remove();
+    }
+
+    // Into place, with the slot for adding more kept at the end.
+    const addSlot = cards.querySelector(':scope > .addcard');
+    for (const el of order) cards.appendChild(el);
+    if (addSlot) cards.appendChild(addSlot);
+
+    this.syncSelection();
+    this.syncCutMarks();
     this.pump();
   }
 
@@ -230,6 +307,10 @@ export class PageGrid {
 
     const card = h('div.pcard', {
       dataset: { id: page.id, index: String(index) },
+      // Cards rendered while the Copy text tool is open must not be draggable
+      // either, or selection dies on them the moment the grid re-renders.
+      // A real boolean, not a string: `draggable="false"` is a non-empty string
+      // and would set the property to true.
       // Cards rendered while the Copy text tool is open must not be draggable
       // either, or selection dies on them the moment the grid re-renders.
       // A real boolean, not a string: `draggable="false"` is a non-empty string
@@ -318,25 +399,25 @@ export class PageGrid {
 
     const remove = h('button.filecard__remove', {
       type: 'button',
-      title: `Remove ${group.source?.name ?? 'this file'}`,
-      'aria-label': `Remove ${group.source?.name ?? 'this file'}`,
+      title: `Remove ${group.name}`,
+      'aria-label': `Remove ${group.name}`,
       onclick: (event) => {
         event.stopPropagation();
-        this.handlers.onCommand('remove-file', { srcId: group.srcId });
+        this.handlers.onCommand('remove-file', { groupId: group.id });
       },
     }, svgIcon(['M3 6h18', 'M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2', 'M19 6l-1 13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6']));
 
     const card = h('div.filecard', {
-      dataset: { src: group.srcId },
+      dataset: { src: group.srcId, group: group.id },
       draggable: true,
       tabindex: '0',
-      title: group.source?.name ?? '',
+      title: group.name,
     },
       h('div.pcard__frame', shell,
         remove,
         h('span.filecard__count', `${count} ${count === 1 ? 'page' : 'pages'}`),
       ),
-      h('div.filecard__name', group.source?.name ?? 'Unknown file'),
+      h('div.filecard__name', group.name),
     );
 
     card.addEventListener('click', () => {
@@ -352,9 +433,9 @@ export class PageGrid {
     });
     card.addEventListener('dblclick', () => this.handlers.onOpenPage(cover));
     card.addEventListener('dragstart', (event) => {
-      this.dragSrcId = group.srcId;
+      this.dragSrcId = group.id;
       event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', group.srcId);
+      event.dataTransfer.setData('text/plain', group.id);
       requestAnimationFrame(() => this.root.classList.add('is-dragging'));
     });
     card.addEventListener('dragend', () => this.onDragEnd());
@@ -372,7 +453,7 @@ export class PageGrid {
       event.preventDefault();
       const rect = card.getBoundingClientRect();
       const after = event.clientX > rect.left + rect.width / 2;
-      this.handlers.onCommand('move-file', { srcId: this.dragSrcId, targetSrcId: group.srcId, after });
+      this.handlers.onCommand('move-file', { groupId: this.dragSrcId, targetGroupId: group.id, after });
       this.onDragEnd();
     });
 
@@ -580,6 +661,14 @@ export class PageGrid {
 
   // --------------------------------------------------------- drag and drop
 
+  /**
+   * Decides what is being carried when a page is picked up.
+   *
+   * A page that is part of the selection carries the whole selection with it;
+   * one that is not becomes the selection, because carrying a page the reader
+   * has not marked and silently taking four others along is not what the grab
+   * looked like.
+   */
   onDragStart(event, page) {
     if (!this.ws.selection.has(page.id)) {
       this.ws.selection.clear();
@@ -599,6 +688,58 @@ export class PageGrid {
     this.dragSrcId = null;
     this.root.classList.remove('is-dragging');
     this.clearDropHints();
+  }
+
+  /**
+   * Moves the list along while a card is held near its top or bottom edge.
+   *
+   * Dragging with the browser's own drag-and-drop swallows the wheel: for as
+   * long as a card is held, Chromium sends no wheel events at all. So a page
+   * picked up at the foot of a long document could not be carried to the head
+   * of it — the hand that would scroll is the hand holding the card. Every list
+   * that can be reordered solves this the same way, by moving itself when the
+   * pointer comes near an edge, faster the nearer it gets.
+   *
+   * Driven by animation frames rather than by the drag events themselves: those
+   * stop arriving the moment the pointer stops moving, and a pointer held
+   * deliberately against the edge is exactly when the list has to keep going.
+   */
+  wireDragScroll() {
+    let pointerY = null;
+    let frame = 0;
+
+    const stop = () => {
+      pointerY = null;
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+    };
+
+    const step = () => {
+      frame = 0;
+      if (pointerY == null) return;
+      const box = this.root.getBoundingClientRect();
+      const above = box.top + DRAG_SCROLL_BAND - pointerY;
+      const below = pointerY - (box.bottom - DRAG_SCROLL_BAND);
+      const reach = above > 0 ? -above : below > 0 ? below : 0;
+      if (!reach) return;
+
+      // The last stretch before the edge is the fastest, so a long list can be
+      // crossed without the pointer leaving the window.
+      const speed = Math.min(Math.abs(reach) / DRAG_SCROLL_BAND, 1) * DRAG_SCROLL_SPEED;
+      const was = this.root.scrollTop;
+      this.root.scrollTop = was + Math.sign(reach) * speed;
+      // At either end there is nothing left to do until the pointer moves again.
+      if (this.root.scrollTop !== was) frame = requestAnimationFrame(step);
+    };
+
+    this.root.addEventListener('dragover', (event) => {
+      pointerY = event.clientY;
+      if (!frame) frame = requestAnimationFrame(step);
+    });
+    this.root.addEventListener('drop', stop);
+    // On the document because a drag can end anywhere, including outside the
+    // window, and the card it started from may have been redrawn by then.
+    document.addEventListener('dragend', stop);
   }
 
   clearDropHints() {
@@ -631,7 +772,7 @@ export class PageGrid {
 
   signatureOf(page) {
     return JSON.stringify([
-      page.id, page.rotate, page.angle, page.crop, page.bg, page.rasterId,
+      page.id, page.srcId, page.srcIndex, page.base, page.rotate, page.angle, page.crop, page.bg, page.rasterId,
       page.annots.map((a) => [a.id, a.x, a.y, a.w, a.h, a.text, a.size, a.color, a.family, a.bold, a.italic,
         a.align, a.valign, a.marks, a.bgColor, a.border, a.rotate, a.opacity]),
       Math.round(this.zoom * 100),
@@ -654,6 +795,9 @@ export class PageGrid {
     const signature = this.signatureOf(page);
     const cached = this.thumbCache.get(signature);
     if (cached) {
+      // What this shell is showing, so that bringing the grid in line can tell
+      // a card whose picture is still right from one that has to be redrawn.
+      shell.dataset.sig = signature;
       shell.replaceChildren(cloneCanvas(cached));
       // The overlay is not part of the cached bitmap, so it has to be redrawn
       // here too — skipping it is why the inspection view came back empty after
@@ -673,6 +817,7 @@ export class PageGrid {
         this.thumbCache.delete(this.thumbCache.keys().next().value);
       }
       if (shell.isConnected) {
+        shell.dataset.sig = signature;
         shell.replaceChildren(cloneCanvas(canvas));
         this.drawOcrInspection(shell, page);
         await this.addThumbTextLayer(page, shell);
@@ -714,6 +859,7 @@ PageGrid.prototype.addThumbTextLayer = async function addThumbTextLayer(page, sh
       viewport: textViewport,
     }).render();
   }
+  fitTextWidths(layer);
   if (hasOcr) appendOcrText(layer, page, mapper.displayWidth, mapper.displayHeight, totalQuarter(page));
   // What a drag across the page picks up follows the order these are in, and a
   // PDF stores its words in the order they were drawn rather than read.

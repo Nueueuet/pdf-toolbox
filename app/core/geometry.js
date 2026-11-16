@@ -91,15 +91,6 @@ export function makeMapper(viewport, page) {
 }
 
 /**
- * Length of one point of display space measured along the user-space axes.
- * Used to convert font sizes and stroke widths, which are direction independent.
- */
-export function unitScale(viewport) {
-  // viewports produced by getViewport({scale: 1}) are always 1:1 in magnitude.
-  return 1 / (viewport.scale || 1);
-}
-
-/**
  * The rectangle one run of a page's text occupies, in display-space fractions.
  *
  * A run is measured along its own two directions, not along the page's. `width`
@@ -213,4 +204,21 @@ export function normalizeCrop(crop) {
   const bottom = Math.max(Math.min(crop.bottom, 1), top + 0.02);
   const isFull = left === 0 && top === 0 && right === 1 && bottom === 1;
   return isFull ? null : { left, top, right, bottom };
+}
+
+/**
+ * Groups boxes into lines, top to bottom, each line left to right.
+ *
+ * @param {{mid: number, left: number, height: number, index: number}[]} items
+ * @returns {object[][]} the same items, one array per line
+ */
+export function orderRows(items) {
+  const rows = [];
+  for (const item of [...items].sort((a, b) => a.mid - b.mid || a.index - b.index)) {
+    const row = rows.at(-1);
+    if (row && item.mid - row[0].mid <= Math.min(item.height, row[0].height) * 0.5) row.push(item);
+    else rows.push([item]);
+  }
+  for (const row of rows) row.sort((a, b) => a.left - b.left || a.index - b.index);
+  return rows;
 }

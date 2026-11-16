@@ -2,6 +2,7 @@
  * Application shell: owns the workspace, decides whether the centre shows the
  * page grid or the viewer, and hands every tool the same context.
  */
+import { DocumentSearch } from './ui/document-search.js';
 import { $, h, clear } from './util/dom.js';
 import { Workspace, normalizeQuarter } from './core/workspace.js';
 import { PageGrid } from './ui/pagegrid.js';
@@ -18,7 +19,9 @@ import { targetOf, nameFromUrl, turnOff } from './core/intercept.js';
 import { toast, progressToast } from './ui/toast.js';
 import { baseName, formatBytes } from './util/format.js';
 import { parseRange, formatRange } from './util/ranges.js';
-import { rangeField } from './ui/controls.js';
+import { rangeField, textInput, field as labelled } from './ui/controls.js';
+import { withExtension } from './tools/organize.js';
+import { wireZoomInput, nextZoom, zoomLabel } from './ui/zoom.js';
 import * as storage from './core/storage.js';
 
 /** Where the shell remembers how it was left. */
@@ -26,6 +29,7 @@ const SHELL_KEY = 'shell';
 /** How wide the options panel was dragged to. */
 const PANEL_KEY = 'panel-width';
 import { IN_EXTENSION } from './core/paths.js';
+import { eraseInkGesture } from './core/ink-erase.js';
 import { makeAnnot, makeInk } from './core/annots.js';
 import { PDFDocument } from '../vendor/pdf-lib.esm.js';
 
@@ -77,7 +81,7 @@ class App {
       // stays in front of the reader however far into a page they have moved.
       onBusy: (busy) => { this.el.drawing.hidden = !busy; },
       onZoomChange: (zoom, isFit) => {
-        $('#viewerZoom').textContent = `${Math.round(zoom * 100)}%`;
+        this.syncViewerZoomInput?.(zoom);
         this.onViewerZoom?.(zoom, isFit);
       },
       // Editing happens on the pages the viewer shows, so these come here.
@@ -89,15 +93,18 @@ class App {
       // A stroke of the pen: one movement, one entry in the history.
       onInk: (points, style) => this.addInk(points, style),
       onEraseInk: (id) => this.eraseInk(id),
+      onEraseGesture: (points, style) => this.eraseGesture(points, style),
       // One undo step per editing session, not one per keystroke.
       onCommitText: (annot, after) => {
         this.ws.commit('Edit text', () => {
           annot.text = after.text;
           annot.marks = after.marks;
+          if (after.w != null) { annot.w = after.w; annot.h = after.h; }
         }, { structural: false });
       },
     });
 
+    this.documentSearch = new DocumentSearch(this);
     this.buildRail();
     this.wireChrome();
     this.wireDropTarget();
@@ -115,6 +122,12 @@ class App {
       else this.viewer.rebind(this.currentPage());
     });
     this.ws.on('history', () => this.syncHistoryButtons());
+    this.ws.on('cuts', () => this.syncDocumentMeta());
+    this.ws.on('view', (event) => {
+      for (const button of document.querySelectorAll('#viewToggle .segmented__btn')) {
+        button.classList.toggle('is-active', button.dataset.view === event.detail);
+      }
+    });
     this.ws.on('selection', () => this.syncSelectionStatus());
 
     this.grid.setZoom(0.3);
@@ -140,6 +153,7 @@ class App {
     loadViewerSettings().then((settings) => {
       this.viewer.layout = settings.layout;
       this.viewer.zoom = settings.zoom;
+      this.viewer.scrollChangesPage = settings.scrollChangesPage;
       if (this.mode === 'viewer') this.viewer.render();
       // The panel was built from the default while this was still being read, so
       // it would otherwise sit there showing an arrangement the viewer is not in.
@@ -482,8 +496,9 @@ class App {
       if (files.length) await this.importFiles(files);
     });
 
-    $('#zoomIn').addEventListener('click', () => this.setZoom(this.grid.zoom + 0.08));
-    $('#zoomOut').addEventListener('click', () => this.setZoom(this.grid.zoom - 0.08));
+    wireZoomInput(this.el.zoomValue, { getZoom: () => this.grid.zoom, setZoom: zoom => this.setZoom(zoom), max: 1.5 });
+    $('#zoomIn').addEventListener('click', () => this.setZoom(nextZoom(this.grid.zoom, 1, 1.5)));
+    $('#zoomOut').addEventListener('click', () => this.setZoom(nextZoom(this.grid.zoom, -1, 1.5)));
     $('#selectAllBtn').addEventListener('click', () => this.grid.selectAll());
     $('#clearSelBtn').addEventListener('click', () => this.grid.clearSelection());
 
@@ -517,6 +532,10 @@ class App {
     $('#rotateLeft').addEventListener('click', () => this.turnCurrentPage(-90));
     $('#rotateRight').addEventListener('click', () => this.turnCurrentPage(90));
     $('#viewerZoomIn').addEventListener('click', () => this.viewer.zoomBy(1));
+    this.syncViewerZoomInput = wireZoomInput($('#viewerZoom'), {
+      getZoom: () => this.viewer.effectiveZoom(),
+      setZoom: zoom => { this.viewer.setZoom(zoom); this.persistViewerSettings(); },
+    });
     $('#viewerZoomOut').addEventListener('click', () => this.viewer.zoomBy(-1));
     $('#viewerFit').addEventListener('click', () => {
       this.viewer.setZoom(null);
@@ -543,7 +562,7 @@ class App {
    */
   guardAgainstReload() {
     window.addEventListener('beforeunload', (event) => {
-      if (this.ws.pageCount === 0 && this.ws.removed.length === 0) return;
+      if (!this.ws.hasUnsavedChanges) return;
       event.preventDefault();
       // Older browsers need returnValue set; the string itself is ignored.
       event.returnValue = 'Your open document has not been saved.';
@@ -577,6 +596,18 @@ class App {
     window.addEventListener('keydown', (event) => {
       const typing = /^(INPUT|TEXTAREA)$/.test(event.target.tagName) || event.target.isContentEditable;
       const meta = event.ctrlKey || event.metaKey;
+      if (meta && event.key.toLowerCase() === 'f' && this.ws.pageCount) {
+        event.preventDefault(); this.documentSearch.open(); return;
+      }
+      if ((event.key === 'F3' || (meta && event.key.toLowerCase() === 'g')) && this.ws.pageCount) {
+        event.preventDefault();
+        if (this.documentSearch.bar.hidden) this.documentSearch.open();
+        else this.documentSearch.move(event.shiftKey ? -1 : 1);
+        return;
+      }
+      if (event.key === 'Escape' && !this.documentSearch.bar.hidden) {
+        event.preventDefault(); this.documentSearch.close(); return;
+      }
 
       // While the caret is in a text box, undo belongs to the text: the browser
       // reverses the typing and our input handler picks the change up.
@@ -779,8 +810,7 @@ class App {
     if (hasPages && !this.activeToolId) this.selectTool(DEFAULT_TOOL);
 
     this.syncDocName();
-    const sourceCount = new Set(this.ws.pages.map((p) => p.srcId)).size;
-    this.el.docMeta.textContent = `${this.ws.pageCount} ${this.ws.pageCount === 1 ? 'page' : 'pages'} · ${sourceCount} ${sourceCount === 1 ? 'file' : 'files'}`;
+    this.syncDocumentMeta();
 
     if (this.currentPageId && !this.ws.pageById(this.currentPageId)) {
       this.currentPageId = this.ws.pages[0]?.id ?? null;
@@ -795,7 +825,7 @@ class App {
      * of a sheet therefore slid the page out from under it, which reads as the
      * stamp having landed somewhere else than it was dropped.
      */
-    if (detail.structural === false) {
+    if (detail?.structural === false) {
       this.surfaceEditor.drawOverlay();
       this.scheduleThumbRefresh();
       this.syncSelectionStatus();
@@ -803,13 +833,20 @@ class App {
       return;
     }
 
-    this.grid.render();
+    // Brought in line rather than built again: removing one page of ninety has
+    // no business redrawing the other eighty-nine.
+    this.grid.sync();
     if (this.mode === 'viewer') {
       this.viewer.rebind(this.currentPage());
       this.syncViewerLabel();
     }
     this.syncSelectionStatus();
     this.syncHistoryButtons();
+  }
+
+  syncDocumentMeta() {
+    const count = this.ws.fileGroups().length;
+    this.el.docMeta.textContent = `${this.ws.pageCount} ${this.ws.pageCount === 1 ? 'page' : 'pages'} · ${count} ${count === 1 ? 'file' : 'files'}`;
   }
 
   /**
@@ -859,7 +896,7 @@ class App {
 
   setZoom(zoom) {
     this.grid.setZoom(zoom);
-    this.el.zoomValue.textContent = `${Math.round(this.grid.zoom * 100)}%`;
+    this.el.zoomValue.value = zoomLabel(this.grid.zoom);
   }
 
   // ------------------------------------------------------------------ tools
@@ -964,6 +1001,16 @@ class App {
     const annot = makeInk(points, style);
     if (annot.points.length < 2 && annot.w < 0.002 && annot.h < 0.002) return;
     this.ws.commit('Draw', () => page.annots.push(annot), { structural: false });
+    this.surfaceEditor.drawOverlay();
+    this.scheduleThumbRefresh();
+  }
+
+  eraseGesture(points, style) {
+    const page = this.currentPage();
+    if (!page) return;
+    const result = eraseInkGesture(page, points, style);
+    if (!result) return;
+    this.ws.commit('Rub out', () => { page.annots = result; }, { structural: false });
     this.surfaceEditor.drawOverlay();
     this.scheduleThumbRefresh();
   }
@@ -1074,7 +1121,8 @@ class App {
   }
 
   persistViewerSettings() {
-    saveViewerSettings({ layout: this.viewer.layout, zoom: this.viewer.zoom });
+    return saveViewerSettings({ layout: this.viewer.layout, zoom: this.viewer.zoom,
+      scrollChangesPage: this.viewer.scrollChangesPage });
   }
 
   /**
@@ -1150,7 +1198,7 @@ class App {
         break;
       case 'move-file':
         this.ws.commit('Reorder files', () => {
-          this.ws.moveFile(payload.srcId, payload.targetSrcId, payload.after);
+          this.ws.moveFile(payload.groupId, payload.targetGroupId, payload.after);
         });
         break;
       case 'add-files':
@@ -1163,8 +1211,9 @@ class App {
         else this.selectTool('ocr');
         break;
       case 'remove-file': {
-        const pages = this.ws.pages.filter((p) => p.srcId === payload.srcId);
-        const name = this.ws.sources.get(payload.srcId)?.name ?? 'file';
+        const group = this.ws.fileGroups().find((g) => g.id === payload.groupId);
+        if (!group) break;
+        const { pages, name } = group;
         if (pages.length >= this.ws.pageCount) {
           toast('That is the only file left', { tone: 'error' });
           break;
@@ -1196,7 +1245,7 @@ class App {
   }
 
   /**
-   * Prints the whole document, from wherever the reader happens to be.
+   * Prints the selected pages (or all pages if none are selected).
    *
    * Opens the Print tool as it goes, so that what is being printed, and the
    * choices about it, are in front of you rather than hidden behind a shortcut.
@@ -1206,7 +1255,7 @@ class App {
     if (this.printNow) return this.printNow();
     const progress = progressToast('Preparing to print…');
     try {
-      const bytes = await buildPdf(this.ws, this.ws.pages, this.exportOptions());
+      const bytes = await buildPdf(this.ws, this.ws.targetPages(), this.exportOptions());
       await printBytes(bytes);
       progress.done('Sent to the printer');
     } catch (err) {
@@ -1259,13 +1308,14 @@ class App {
    * document itself rather than a picture of it: the pages keep their text,
    * their links and their vector art, exactly as saving everything does.
    */
-  async exportCurrent() {
+  async exportCurrent(pages = null) {
     if (this.ws.pageCount === 0) return;
 
-    const choice = await this.askWhichPages();
+    const choice = pages ? { pages, filename: `${baseName(this.ws.name)}.pdf` } : await this.askWhichPages();
     if (!choice) return;
 
     const progress = progressToast('Building PDF…');
+    const savedState = this.ws.captureSaveState(choice.pages, this.exportOptions());
     try {
       const bytes = await buildPdf(this.ws, choice.pages, {
         ...this.exportOptions(),
@@ -1273,6 +1323,7 @@ class App {
         onProgress: (fraction, message) => progress.update(fraction, message),
       });
       await saveFile(bytes, choice.filename);
+      this.ws.markSaved(savedState);
       progress.done(`Saved ${choice.pages.length === this.ws.pageCount
         ? ''
         : `${choice.pages.length} of ${this.ws.pageCount} pages `}— ${formatBytes(bytes.length)}`);
@@ -1286,7 +1337,7 @@ class App {
   askWhichPages() {
     const total = this.ws.pageCount;
     /*
-     * The whole document, always — the same rule the panels follow.
+     * Saving starts with the whole document even when editing tools use a selection.
      *
      * Opening on whatever happened to be selected meant that clicking a page to
      * look at it, and then saving, wrote that one page. The line below the field
@@ -1301,6 +1352,19 @@ class App {
       render: (close) => {
         const summary = h('p.modal__text.modal__text--muted');
         const control = rangeField({ value: start });
+        /*
+         * The name belongs here too. The dialog used to take it silently from
+         * the document and never show it, so the two ways of saving disagreed
+         * without saying so: the Save panel had a name box, this had none, and
+         * nothing you did in one showed in the other. Both write the document's
+         * name, which the title bar and the merge panel also follow, so there is
+         * one name and everywhere shows it.
+         */
+        const nameBox = textInput({
+          value: baseName(this.ws.name),
+          placeholder: 'document',
+          oninput: (value) => this.renameDocument(value),
+        });
 
         const resolve = () => {
           const { pages, error } = parseRange(control.value, total);
@@ -1318,7 +1382,7 @@ class App {
         const submit = () => {
           const pages = resolve();
           if (!pages || pages.length === 0) return;
-          const name = baseName(this.ws.name);
+          const name = baseName(nameBox.value.trim() || this.ws.name) || 'document';
           close({
             pages,
             filename: pages.length === total
@@ -1333,7 +1397,12 @@ class App {
         });
         resolve();
 
+        nameBox.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') submit();
+        });
+
         return h('div',
+          withExtension(labelled('File name', nameBox), nameBox),
           h('label.field',
             h('span.field__label', 'Pages'),
             control,

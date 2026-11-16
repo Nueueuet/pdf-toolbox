@@ -5,14 +5,20 @@
  * the thumbnail grid, the tool previews, and the raster export path.
  */
 import { makeMapper, totalQuarter } from './geometry.js';
-import { pageSize } from './workspace.js';
 import { drawAnnotOnCanvas } from './annots.js';
+import { pdfjsLib } from './pdfjs.js';
+import { pageSize } from './workspace.js';
+import { holdParsed } from './parsecache.js';
 
 /** pdf.js viewport for a page at its total rotation. */
 export async function viewportFor(ws, page, scale = 1) {
   const source = ws.source(page);
   if (source?.kind === 'pdf') {
     const pdfPage = await source.doc.getPage(page.srcIndex + 1);
+    // Drawing this page again should not mean reading it again. Keyed on the
+    // page in the file rather than on the page in the document, so that two
+    // copies of one page share the work.
+    holdParsed(`${page.srcId}:${page.srcIndex}`, pdfPage);
     return { viewport: pdfPage.getViewport({ scale, rotation: totalQuarter(page) }), pdfPage };
   }
   // Images and pure rasters never need user-space mapping, so a stand-in with
@@ -25,7 +31,65 @@ export async function viewportFor(ws, page, scale = 1) {
 }
 
 /**
- * How finely one part of a page can usefully be drawn, in pixels per point.
+ * @param {Workspace} ws
+ * @param {object} page
+ * @param {{scale?: number, withAnnots?: boolean, signal?: AbortSignal}} opts
+ * @returns {Promise<{canvas: HTMLCanvasElement, winW: number, winH: number}>}
+ */
+export async function renderPageCanvas(ws, page, { scale = 1, withAnnots = true, withPdfAnnots = true, yielding = false, signal, intent = 'print' } = {}) {
+  const { viewport, pdfPage } = await viewportFor(ws, page, 1);
+  const mapper = makeMapper(viewport, page);
+  const winW = mapper.outWidth;
+  const winH = mapper.outHeight;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(winW * scale));
+  canvas.height = Math.max(1, Math.round(winH * scale));
+  const ctx = canvas.getContext('2d');
+
+  // Paper is white; PDF pages themselves are transparent.
+  const paper = page.bg?.mode === 'transparent' ? null : page.bg?.color ?? '#ffffff';
+  if (paper) {
+    ctx.fillStyle = paper;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  const raster = ws.raster(page.rasterId);
+  if (raster) {
+    const bitmap = await bitmapFrom(raster);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  } else {
+    const source = ws.source(page);
+    if (source?.kind === 'image') {
+      drawRotatedBitmap(ctx, source.bitmap, page, mapper, scale);
+    } else if (pdfPage) {
+      await renderPdfPage(ctx, pdfPage, page, mapper, scale, signal, intent, withPdfAnnots, yielding);
+    }
+  }
+
+  if (page.bg && page.bg.mode !== 'none') applyBackground(ctx, canvas, page.bg);
+
+  // Mirroring happens to the finished page rather than to each way of drawing
+  // one, so a scan, an image and a PDF page all flip identically — and it lands
+  // after cropping, which is what makes it mirror the page you can see.
+  if (page.flipX || page.flipY) flipCanvas(ctx, canvas, page);
+
+  if (withAnnots && page.annots.length) {
+    // Annotations are stored relative to the *full* page so that changing the
+    // crop never drags them around; shift into the crop window to draw them.
+    ctx.save();
+    ctx.translate(-mapper.window.x * scale, -mapper.window.y * scale);
+    for (const annot of page.annots) {
+      drawAnnotOnCanvas(ctx, annot, mapper.displayWidth, mapper.displayHeight, scale);
+    }
+    ctx.restore();
+  }
+
+  return { canvas, winW, winH, mapper };
+}
+
+/**
+ * How finely a page can usefully be drawn.
  *
  * A page drawn from the file has no limit worth naming: it is instructions, and
  * they can be followed at any size. A page that *is* a picture — a scan, an
@@ -75,10 +139,10 @@ function rasterCeiling(width, height, page) {
  * @param {object} page
  * @param {{x: number, y: number, w: number, h: number}} region in display
  *   points, in the page as it is shown
- * @param {{scale?: number, signal?: AbortSignal}} opts
+ * @param {{scale?: number, withPdfAnnots?: boolean, yielding?: boolean, signal?: AbortSignal}} opts
  * @returns {Promise<{canvas: HTMLCanvasElement}|null>}
  */
-export async function renderPageRegion(ws, page, region, { scale = 1, signal } = {}) {
+export async function renderPageRegion(ws, page, region, { scale = 1, withPdfAnnots = true, yielding = false, signal } = {}) {
   const { viewport, pdfPage } = await viewportFor(ws, page, 1);
   const mapper = makeMapper(viewport, page);
   const winW = mapper.outWidth;
@@ -107,6 +171,8 @@ export async function renderPageRegion(ws, page, region, { scale = 1, signal } =
   const raster = ws.raster(page.rasterId);
   if (raster) {
     const bitmap = await bitmapFrom(raster);
+    // The raster covers the page as it is shown, so the piece is the same part
+    // of the picture.
     const sx = bitmap.width / winW;
     const sy = bitmap.height / winH;
     ctx.drawImage(
@@ -127,13 +193,15 @@ export async function renderPageRegion(ws, page, region, { scale = 1, signal } =
        * the part that can then be made as fine as the screen deserves.
        */
       const shown = pdfPage.getViewport({ scale, rotation: totalQuarter(page) });
-      const window = mapper.window;
+      const w = mapper.window;
       const task = pdfPage.render({
         canvasContext: ctx,
         viewport: shown,
         intent: 'print',
-        transform: [1, 0, 0, 1, -(window.x + want.x) * scale, -(window.y + want.y) * scale],
+        annotationMode: withPdfAnnots ? pdfjsLib.AnnotationMode.ENABLE : pdfjsLib.AnnotationMode.DISABLE,
+        transform: [1, 0, 0, 1, -(w.x + want.x) * scale, -(w.y + want.y) * scale],
       });
+      if (yielding) yieldBetweenSlices(task);
       signal?.addEventListener('abort', () => task.cancel(), { once: true });
       await task.promise;
     } else {
@@ -147,61 +215,34 @@ export async function renderPageRegion(ws, page, region, { scale = 1, signal } =
 }
 
 /**
- * @param {Workspace} ws
- * @param {object} page
- * @param {{scale?: number, withAnnots?: boolean, signal?: AbortSignal}} opts
- * @returns {Promise<{canvas: HTMLCanvasElement, winW: number, winH: number}>}
+ * Lets the window breathe between the slices of a long drawing.
+ *
+ * pdf.js already cuts a drawing into fifteen-millisecond slices, but with
+ * `intent: 'print'` it carries on through `Promise.resolve().then(…)` — a
+ * microtask, which runs before the browser gets a turn. So all the slices run
+ * inside one task and the window is dead for as long as the whole drawing
+ * takes: measured on a sewer plan of 830 pictures, blocks of up to 24 seconds
+ * during which nothing could be clicked or even repainted.
+ *
+ * Handing the continuation to a message port instead puts each slice in a task
+ * of its own, so the window paints and answers the pointer in between.
+ *
+ * A hidden page is left alone deliberately. Timers and messages are held back
+ * in a background tab, and an export that is slow on purpose is better than one
+ * that stalls — which is the same reason the drawing says 'print' at all.
  */
-export async function renderPageCanvas(ws, page, { scale = 1, withAnnots = true, signal, intent = 'print' } = {}) {
-  const { viewport, pdfPage } = await viewportFor(ws, page, 1);
-  const mapper = makeMapper(viewport, page);
-  const winW = mapper.outWidth;
-  const winH = mapper.outHeight;
-
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(winW * scale));
-  canvas.height = Math.max(1, Math.round(winH * scale));
-  const ctx = canvas.getContext('2d');
-
-  // Paper is white; PDF pages themselves are transparent.
-  const paper = page.bg?.mode === 'transparent' ? null : page.bg?.color ?? '#ffffff';
-  if (paper) {
-    ctx.fillStyle = paper;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-  }
-
-  const raster = ws.raster(page.rasterId);
-  if (raster) {
-    const bitmap = await bitmapFrom(raster);
-    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  } else {
-    const source = ws.source(page);
-    if (source?.kind === 'image') {
-      drawRotatedBitmap(ctx, source.bitmap, page, mapper, scale);
-    } else if (pdfPage) {
-      await renderPdfPage(ctx, pdfPage, page, mapper, scale, signal, intent);
+function yieldBetweenSlices(task) {
+  const channel = new MessageChannel();
+  let carryOn = null;
+  channel.port1.onmessage = () => carryOn?.();
+  task.onContinue = (cont) => {
+    if (document.visibilityState === 'hidden') {
+      cont();
+      return;
     }
-  }
-
-  if (page.bg && page.bg.mode !== 'none') applyBackground(ctx, canvas, page.bg);
-
-  // Mirroring happens to the finished page rather than to each way of drawing
-  // one, so a scan, an image and a PDF page all flip identically — and it lands
-  // after cropping, which is what makes it mirror the page you can see.
-  if (page.flipX || page.flipY) flipCanvas(ctx, canvas, page);
-
-  if (withAnnots && page.annots.length) {
-    // Annotations are stored relative to the *full* page so that changing the
-    // crop never drags them around; shift into the crop window to draw them.
-    ctx.save();
-    ctx.translate(-mapper.window.x * scale, -mapper.window.y * scale);
-    for (const annot of page.annots) {
-      drawAnnotOnCanvas(ctx, annot, mapper.displayWidth, mapper.displayHeight, scale);
-    }
-    ctx.restore();
-  }
-
-  return { canvas, winW, winH, mapper };
+    carryOn = cont;
+    channel.port2.postMessage(0);
+  };
 }
 
 /**
@@ -210,7 +251,7 @@ export async function renderPageCanvas(ws, page, { scale = 1, withAnnots = true,
  * moment the tab goes to the background — so a user who switches tabs mid-export
  * comes back to a job frozen at 40%. The 'print' loop has no such dependency.
  */
-async function renderPdfPage(ctx, pdfPage, page, mapper, scale, signal, intent) {
+async function renderPdfPage(ctx, pdfPage, page, mapper, scale, signal, intent, withPdfAnnots, yielding) {
   const viewport = pdfPage.getViewport({ scale, rotation: totalQuarter(page) });
   const hasCrop = Boolean(page.crop);
 
@@ -225,7 +266,9 @@ async function renderPdfPage(ctx, pdfPage, page, mapper, scale, signal, intent) 
     targetCtx.fillRect(0, 0, target.width, target.height);
   }
 
-  const task = pdfPage.render({ canvasContext: targetCtx, viewport, intent });
+  const task = pdfPage.render({ canvasContext: targetCtx, viewport, intent,
+    annotationMode: withPdfAnnots ? pdfjsLib.AnnotationMode.ENABLE : pdfjsLib.AnnotationMode.DISABLE });
+  if (yielding) yieldBetweenSlices(task);
   signal?.addEventListener('abort', () => task.cancel(), { once: true });
   await task.promise;
 
@@ -263,7 +306,7 @@ function flipCanvas(ctx, canvas, page) {
 
 /**
  * @param {{x: number, y: number, w: number, h: number}} [region] part of the
- *   visible page to draw, in display points; the whole of it by default
+ *   page to draw, in display points, rather than the whole of it
  */
 function drawRotatedBitmap(ctx, bitmap, page, mapper, scale, region) {
   const q = totalQuarter(page);
@@ -279,12 +322,14 @@ function drawRotatedBitmap(ctx, bitmap, page, mapper, scale, region) {
   const w = mapper.window;
   const sx = full.width / mapper.displayWidth;
   const sy = full.height / mapper.displayHeight;
-  const part = region
+  // The crop window places the page in the picture; a region is a part of that
+  // window, so the two offsets add.
+  const cut = region
     ? { x: w.x + region.x, y: w.y + region.y, w: region.w, h: region.h }
     : { x: w.x, y: w.y, w: w.w, h: w.h };
   ctx.drawImage(
     full,
-    part.x * sx, part.y * sy, part.w * sx, part.h * sy,
+    cut.x * sx, cut.y * sy, cut.w * sx, cut.h * sy,
     0, 0, ctx.canvas.width, ctx.canvas.height,
   );
 }
@@ -334,12 +379,4 @@ async function bitmapFrom(raster) {
   const bitmap = await createImageBitmap(raster.blob);
   bitmapCache.set(raster, bitmap);
   return bitmap;
-}
-
-/** Convenience wrapper used by the exporters. */
-export async function renderPageBlob(ws, page, { dpi = 150, mime = 'image/png', quality = 0.85 } = {}) {
-  const scale = dpi / 72;
-  const { canvas } = await renderPageCanvas(ws, page, { scale });
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, mime, quality));
-  return { blob, width: canvas.width, height: canvas.height };
 }

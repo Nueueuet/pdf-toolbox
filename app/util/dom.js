@@ -44,7 +44,6 @@ export function clear(el) {
 }
 
 export const $ = (sel, root = document) => root.querySelector(sel);
-export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 /** Inline SVG icon from a 24x24 path definition. */
 export function icon(paths, { size = 20, stroke = 1.7 } = {}) {

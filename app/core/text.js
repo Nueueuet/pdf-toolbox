@@ -80,9 +80,3 @@ export function toCsv(rows, { delimiter = ',', bom = true } = {}) {
   const body = rows.map((row) => row.map(escape).join(delimiter)).join('\r\n');
   return (bom ? '﻿' : '') + body;
 }
-
-/** Plain reading-order text, used by the "plain text" CSV fallback. */
-export async function extractText(ws, page) {
-  const rows = await extractRows(ws, page);
-  return rows.map((cells) => cells.join(' ')).join('\n');
-}

@@ -8,12 +8,15 @@
  *           be expressed in the original page objects — free-angle rotation,
  *           background replacement, compression, upscaling, images.
  */
-import { PDFDocument, StandardFonts, PDFName, degrees, rgb, LineCapStyle } from '../../vendor/pdf-lib.esm.js';
+import { PDFDocument, StandardFonts, PDFName, PDFString, degrees, rgb, LineCapStyle, setCharacterSqueeze } from '../../vendor/pdf-lib.esm.js';
+import { LAYOUT_KEY, describeLayout, packLayout } from './layout.js';
 import { makeMapper, totalQuarter } from './geometry.js';
+import { OCR_MARGIN } from './ocr.js';
 import { renderPageCanvas, viewportFor } from './render.js';
 import { layoutAnnot, anchorOf } from './annots.js';
 import { standardFontFor, primeFontMetrics, sanitize } from './fonts.js';
 import { hexToUnit } from '../util/format.js';
+import { flattenPdfAnnotations } from './pdfannotations.js';
 
 /** A page can only stay vector if every edit on it is expressible in PDF objects. */
 export function needsRaster(ws, page, opts) {
@@ -47,12 +50,18 @@ export async function buildPdf(ws, pages, opts = {}) {
     // watermarks. Printing a form to fill in by hand wants the form, not the
     // note stuck to it.
     includeAnnots = true,
+    sourceAnnotations = 'preserve', // 'flatten' for printing; 'remove' to omit source entries
+    // Keeps the file boundaries of a merged document inside the saved PDF. Off
+    // for printing, where nothing is kept, and switchable because it writes the
+    // original file names into the file.
+    rememberLayout = true,
   } = opts;
 
   await primeFontMetrics();
 
   const out = await PDFDocument.create();
   const sourceDocs = new Map();
+  const annotationFallbacks = new Map();
   const fontCache = new Map();
 
   const embedFont = async (family, bold, italic) => {
@@ -70,6 +79,11 @@ export async function buildPdf(ws, pages, opts = {}) {
           password: source.password ?? undefined,
         }),
       );
+      if (sourceAnnotations === 'flatten') {
+        annotationFallbacks.set(source.id, flattenPdfAnnotations(sourceDocs.get(source.id)));
+      } else if (sourceAnnotations === 'remove') {
+        for (const page of sourceDocs.get(source.id).getPages()) page.node.delete(PDFName.of('Annots'));
+      }
     }
     return sourceDocs.get(source.id);
   };
@@ -77,13 +91,16 @@ export async function buildPdf(ws, pages, opts = {}) {
   for (const [index, page] of pages.entries()) {
     onProgress?.(index / pages.length, `Page ${index + 1} of ${pages.length}`);
 
-    if (needsRaster(ws, page, opts)) {
-      await addRasterPage(out, ws, page, { rasterDpi, rasterMime, jpegQuality, includeAnnots });
+    const source = ws.source(page);
+    const raster = needsRaster(ws, page, opts);
+    const srcDoc = !raster && source?.kind === 'pdf' ? await loadSourceDoc(source) : null;
+    const fallback = annotationFallbacks.get(source?.id)?.has(page.srcIndex);
+    if (raster || fallback) {
+      await addRasterPage(out, ws, page, { rasterDpi, rasterMime, jpegQuality, includeAnnots,
+        withPdfAnnots: sourceAnnotations !== 'remove', intent: sourceAnnotations === 'flatten' ? 'display' : 'print' });
       continue;
     }
 
-    const source = ws.source(page);
-    const srcDoc = await loadSourceDoc(source);
     const [copied] = await out.copyPages(srcDoc, [page.srcIndex]);
     out.addPage(copied);
 
@@ -120,6 +137,20 @@ export async function buildPdf(ws, pages, opts = {}) {
   out.setProducer('PDF Toolbox');
   out.setModificationDate(new Date());
 
+  /*
+   * Which pages came from which file, so that a merged document opens here as
+   * the several files it was made of rather than as one long one. Invisible to
+   * every other reader — it is a key of our own in the information dictionary,
+   * which is not page content and so is neither shown nor printed.
+   */
+  if (rememberLayout) {
+    const layout = describeLayout(ws, pages);
+    if (layout) {
+      const info = out.context.lookup(out.context.trailerInfo.Info);
+      info?.set(PDFName.of(LAYOUT_KEY), PDFString.of(packLayout(layout)));
+    }
+  }
+
   if (password) applyEncryption(out, password);
 
   const bytes = await out.save({ useObjectStreams: true });
@@ -135,8 +166,8 @@ export async function buildPdf(ws, pages, opts = {}) {
  * selected, copied and searched — in this app and in any other PDF reader, long
  * after the file has been saved.
  *
- * Each word is scaled so its glyphs span the box recognition reported, which
- * keeps selection rectangles lined up with the ink underneath.
+ * Each word is fitted to the ink recognition found, which keeps selection
+ * rectangles lined up with it.
  */
 async function drawOcrLayer(pdfPage, words, mapper, font) {
   const rotate = degrees(mapper.drawRotation);
@@ -145,34 +176,43 @@ async function drawOcrLayer(pdfPage, words, mapper, font) {
     const text = sanitize(word.text);
     if (!text.trim()) continue;
 
-    // Height first: the box is the glyph height, and font size is close enough
-    // to that for selection to feel right.
-    const boxHeight = word.h * mapper.displayHeight;
-    const boxWidth = word.w * mapper.displayWidth;
-    const size = Math.max(1, boxHeight * 0.82);
+    // The ink, not the box: recognition leaves a margin around every word, and
+    // text written to the full box is selected wider and taller than it looks.
+    const pad = word.h * mapper.displayHeight * OCR_MARGIN;
+    const size = Math.max(1, word.h * mapper.displayHeight - 2 * pad);
+    const width = Math.max(1, word.w * mapper.displayWidth - 2 * pad);
 
-    // Then squeeze horizontally so the run ends where the ink ends.
-    const natural = font.widthOfTextAtSize(text, size);
-    const scale = natural > 0 ? Math.min(4, Math.max(0.2, boxWidth / natural)) : 1;
+    // Squeezed sideways only, so the run ends where the ink ends while its
+    // height stays the height of the line.
+    // Letter by letter: asked for the whole run, the font takes kerning off,
+    // which the page does not apply when it draws.
+    let natural = 0;
+    for (const char of text) natural += font.widthOfTextAtSize(char, size);
+    const squeeze = natural > 0 ? Math.min(400, Math.max(20, (width / natural) * 100)) : 100;
 
-    // Baseline sits a little above the bottom of the box.
-    const at = mapper.pageFractionToUser(word.x, word.y + word.h - boxHeight * 0.2 / mapper.displayHeight);
+    // Baseline a descender's depth above the bottom of the ink.
+    const at = mapper.pageFractionToUser(
+      word.x + pad / mapper.displayWidth,
+      word.y + word.h - (pad + size * 0.2) / mapper.displayHeight,
+    );
 
+    pdfPage.pushOperators(setCharacterSqueeze(squeeze));
     pdfPage.drawText(text, {
       x: at.x,
       y: at.y,
-      size: size * scale,
+      size,
       font,
       rotate,
       // Invisible, but present: extraction and selection both still find it.
       opacity: 0,
     });
   }
+  pdfPage.pushOperators(setCharacterSqueeze(100));
 }
 
-async function addRasterPage(out, ws, page, { rasterDpi, rasterMime, jpegQuality, includeAnnots = true }) {
+async function addRasterPage(out, ws, page, { rasterDpi, rasterMime, jpegQuality, includeAnnots = true, withPdfAnnots = true, intent = 'print' }) {
   const scale = rasterDpi / 72;
-  const { canvas, winW, winH } = await renderPageCanvas(ws, page, { scale, withAnnots: includeAnnots });
+  const { canvas, winW, winH } = await renderPageCanvas(ws, page, { scale, withAnnots: includeAnnots, withPdfAnnots, intent });
 
   // JPEG cannot carry transparency, so a transparent background forces PNG.
   const mime = page.bg?.mode === 'transparent' ? 'image/png' : rasterMime;
@@ -260,21 +300,17 @@ function drawInkOnPage(pdfPage, annot, mapper) {
   const points = (annot.points ?? []).map((p) => mapper.pageFractionToUser(p.x, p.y));
   if (points.length === 0) return;
 
-  const stroke = {
-    thickness: annot.width ?? 2,
-    color: toRgb(annot.color),
-    opacity: annot.opacity ?? 1,
-    lineCap: LineCapStyle.Round,
-  };
-
-  // A tap is a dot: a line from a point to itself, which a round cap makes round.
-  if (points.length === 1) {
-    pdfPage.drawLine({ start: points[0], end: points[0], ...stroke });
-    return;
-  }
-  for (let i = 1; i < points.length; i++) {
-    pdfPage.drawLine({ start: points[i - 1], end: points[i], ...stroke });
-  }
+  // One painted path avoids darker joins in transparent marker strokes.
+  if (points.length === 1) points.push({ x: points[0].x + .01, y: points[0].y });
+  const path = points.map((p, i) => `${i ? 'L' : 'M'} ${p.x} ${-p.y}`).join(' ');
+  pdfPage.drawSvgPath(path, {
+    x: 0, y: 0,
+    borderWidth: annot.width ?? 2,
+    borderColor: toRgb(annot.color),
+    borderOpacity: annot.opacity ?? 1,
+    borderLineCap: LineCapStyle.Round,
+    blendMode: annot.blendMode === 'Multiply' ? 'Multiply' : 'Normal',
+  });
 }
 
 /**

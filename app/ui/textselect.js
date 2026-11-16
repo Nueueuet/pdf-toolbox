@@ -20,6 +20,9 @@
  * stray press to catch hold of.
  */
 
+import { orderRows } from '../core/geometry.js';
+import { OCR_MARGIN } from '../core/ocr.js';
+
 /** How much more a line above or below counts than a column to the side. */
 const LINE_WEIGHT = 4;
 
@@ -109,6 +112,99 @@ export function textPositionAt(layer, x, y) {
   return offsetInWord(span, x);
 }
 
+/** Widest gap, in line heights, still filled in as the space between two words. */
+const WORD_GAP = 0.7;
+
+/**
+ * The bars to draw for a selection: one per stretch of selected text on a line.
+ *
+ * The browser's own highlight is a box per piece, as tall as the piece's font
+ * and drawn translucent — so on a page of pieces, lines overlap into darker
+ * bands and a tall handwritten figure covers its neighbours. Here the pieces of
+ * a line are joined across word spaces (not across a column gutter), and where
+ * two lines meet or overlap, both end at the middle between them.
+ *
+ * @param {{left: number, right: number, top: number, bottom: number}[]} pieces
+ * @returns {{left: number, right: number, top: number, bottom: number}[]}
+ */
+export function selectionBars(pieces) {
+  const rows = orderRows(pieces.map((p, index) => ({ ...p, index, mid: (p.top + p.bottom) / 2, height: p.bottom - p.top })))
+    .map((row) => {
+      const bars = [];
+      for (const { left, right, top, bottom } of row) {
+        const last = bars.at(-1);
+        if (last && left - last.right <= WORD_GAP * Math.min(bottom - top, last.bottom - last.top)) {
+          last.right = Math.max(last.right, right);
+          last.top = Math.min(last.top, top);
+          last.bottom = Math.max(last.bottom, bottom);
+        } else bars.push({ left, right, top, bottom });
+      }
+      return bars;
+    });
+
+  rows.forEach((row, number) => {
+    for (const above of row) {
+      for (const below of rows[number + 1] ?? []) {
+        if (above.left >= below.right || below.left >= above.right) continue;
+        const height = Math.min(above.bottom - above.top, below.bottom - below.top);
+        if (below.top - above.bottom < WORD_GAP * height) above.bottom = below.top = (above.bottom + below.top) / 2;
+      }
+    }
+  });
+  return rows.flat();
+}
+
+/** Redraws the selection as bars over the pages it runs through. */
+function paintSelection() {
+  for (const old of document.querySelectorAll('.selmark')) old.remove();
+  const selection = window.getSelection();
+  if (!selection.rangeCount || selection.isCollapsed) return;
+  const range = selection.getRangeAt(0);
+  const part = document.createRange();
+
+  for (const layer of document.querySelectorAll('.textlayer')) {
+    if (!range.intersectsNode(layer)) continue;
+    const host = layer.parentElement.getBoundingClientRect();
+    if (!host.width || !host.height) continue;
+
+    const pieces = [];
+    for (const span of layer.children) {
+      // shortcut: a run set at an angle gets no bar (its box is not its shape); draw quads if watermarks need marking.
+      if (span.tagName !== 'SPAN' || !span.firstChild || isTurned(span) || !range.intersectsNode(span)) continue;
+      part.selectNodeContents(span);
+      const fromStart = range.compareBoundaryPoints(Range.START_TO_START, part) <= 0;
+      const toEnd = range.compareBoundaryPoints(Range.END_TO_END, part) >= 0;
+      if (!fromStart) part.setStart(range.startContainer, range.startOffset);
+      if (!toEnd) part.setEnd(range.endContainer, range.endOffset);
+      if (!part.toString().trim()) continue;
+      const { left, right, top, bottom } = part.getBoundingClientRect();
+      // Recognition boxes its words with a margin around the ink; taken off
+      // again here, except where the selection ends inside the word.
+      const pad = span.classList.contains('ocrword') ? (bottom - top) * OCR_MARGIN : 0;
+      const piece = { left: left + (fromStart ? pad : 0), right: right - (toEnd ? pad : 0), top: top + pad, bottom: bottom - pad };
+      if (piece.right - piece.left > 0.5) pieces.push(piece);
+    }
+
+    // In fractions of the page, so the bars stay put through zoom and scroll.
+    for (const bar of selectionBars(pieces)) {
+      const mark = document.createElement('div');
+      mark.className = 'selmark';
+      mark.style.left = `${((bar.left - host.left) / host.width) * 100}%`;
+      mark.style.top = `${((bar.top - host.top) / host.height) * 100}%`;
+      mark.style.width = `${((bar.right - bar.left) / host.width) * 100}%`;
+      mark.style.height = `${((bar.bottom - bar.top) / host.height) * 100}%`;
+      layer.parentElement.appendChild(mark);
+    }
+  }
+}
+
+let paintQueued = false;
+document.addEventListener('selectionchange', () => {
+  if (paintQueued) return;
+  paintQueued = true;
+  requestAnimationFrame(() => { paintQueued = false; paintSelection(); });
+});
+
 /**
  * Makes dragging across a page select the words dragged across.
  *
@@ -144,6 +240,9 @@ export function wireTextSelection(root) {
 
   const onPointerMove = (event) => {
     if (!dragging) return;
+    // A release outside the browser can be missed. Never keep dragging a
+    // selection (and triggering browser auto-scroll) after the button is up.
+    if (!(event.buttons & 1)) { onPointerUp(); return; }
     // Dragging off the page keeps the last page dragged on, so the selection
     // grows to the edge rather than stopping dead at it.
     const layer = layerAt(event.clientX, event.clientY) ?? dragging.layer;
@@ -165,11 +264,13 @@ export function wireTextSelection(root) {
   document.addEventListener('pointermove', onPointerMove);
   document.addEventListener('pointerup', onPointerUp);
   document.addEventListener('pointercancel', onPointerUp);
+  window.addEventListener('blur', onPointerUp);
 
   return () => {
     root.removeEventListener('pointerdown', onPointerDown);
     document.removeEventListener('pointermove', onPointerMove);
     document.removeEventListener('pointerup', onPointerUp);
     document.removeEventListener('pointercancel', onPointerUp);
+    window.removeEventListener('blur', onPointerUp);
   };
 }

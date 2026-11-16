@@ -37,8 +37,9 @@ const save = {
     ctx.onClose(ctx.ws.on('name', followName));
     ctx.onClose(ctx.ws.on('pages', followName));
 
-    const scope = pageScope(ctx, { label: 'Pages to save' });
+    const scope = pageScope(ctx, { label: 'Pages to save', defaultScope: 'all' });
     const withAnnots = checkbox({ label: 'Include text boxes, stamps and watermarks', checked: true });
+    const withLayout = checkbox({ label: 'Remember which pages came from which file', checked: true });
 
     const run = async () => {
       const pages = scope.resolve();
@@ -47,14 +48,20 @@ const save = {
 
       const filename = `${name.value.trim() || 'document'}.pdf`;
       const progress = progressToast('Building PDF…');
+      const options = {
+        ...ctx.app.exportOptions(),
+        includeAnnots: withAnnots.checked,
+        rememberLayout: withLayout.checked,
+      };
+      const savedState = ctx.ws.captureSaveState(pages, options);
       try {
         const bytes = await buildPdf(ctx.ws, pages, {
-          ...ctx.app.exportOptions(),
-          includeAnnots: withAnnots.checked,
+          ...options,
           title: ctx.ws.name,
           onProgress: (fraction, message) => progress.update(fraction, message),
         });
         await saveFile(bytes, filename);
+        ctx.ws.markSaved(savedState);
         const part = pages.length === ctx.ws.pageCount ? '' : `${pages.length} of ${ctx.ws.pageCount} pages `;
         progress.done(`Saved ${part}— ${formatBytes(bytes.length)}`);
       } catch (err) {
@@ -65,7 +72,10 @@ const save = {
 
     return h('div',
       section('File name', withExtension(field(null, name), name)),
-      section('What to save', scope.el, withAnnots),
+      section('What to save', scope.el, withAnnots, withLayout,
+        hint('Opened here again, a merged document falls back apart into the files it was made of. '
+          + 'The note holds their names, sits where page content cannot, and is never shown or printed — '
+          + 'other PDF readers ignore it. Turn it off to leave the original file names out of the file.')),
       section(null,
         buttonRow(primary('Save PDF', { onclick: run })),
         hint('Ctrl+S saves the whole document without coming here first.'),

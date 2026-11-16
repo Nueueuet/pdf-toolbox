@@ -20,8 +20,7 @@ const COMPRESS_LEVELS = [
  * Estimates the compressed size by actually encoding a few pages at the target
  * settings and extrapolating. Slower than a formula, but it does not lie.
  */
-async function estimateSize(ws, level, sampleCount = 3) {
-  const pages = ws.pages;
+async function estimateSize(ws, level, pages = ws.pages, sampleCount = 3) {
   if (pages.length === 0) return 0;
 
   const step = Math.max(1, Math.floor(pages.length / sampleCount));
@@ -47,6 +46,7 @@ const compress = {
   icon: 'M4 14h6v6 M20 10h-6V4 M14 10l7-7 M3 21l7-7',
   blurb: 'Shrink the file by re-encoding pages as images. Every level shows what you would actually get.',
   panel(ctx) {
+    const scope = pageScope(ctx);
     const currentSize = h('span.stat__value', '—');
     const cards = radioCards({
       value: 'balanced',
@@ -64,6 +64,8 @@ const compress = {
 
     const refreshEstimates = async () => {
       const run = ++estimateRun;
+      const pages = scope.resolve();
+      if (!pages?.length) return;
       const original = [...ctx.ws.sources.values()].reduce((sum, s) => sum + (s.size ?? 0), 0);
       currentSize.textContent = original ? formatBytes(original) : '—';
       warning.textContent = '';
@@ -73,10 +75,10 @@ const compress = {
       for (const level of COMPRESS_LEVELS) {
         if (run !== estimateRun) return;
         try {
-          const size = await estimateSize(ctx.ws, level);
+          const size = await estimateSize(ctx.ws, level, pages);
           if (run !== estimateRun) return;
           estimates.set(level.value, size);
-          const saved = original ? Math.round((1 - size / original) * 100) : null;
+          const saved = original && pages.length === ctx.ws.pageCount ? Math.round((1 - size / original) * 100) : null;
           cards.setMeta(
             level.value,
             saved == null ? formatBytes(size)
@@ -92,7 +94,7 @@ const compress = {
       // Rasterising a document that is mostly text and vector art costs more
       // bytes than it saves. Say so rather than promising a saving.
       const best = Math.min(...[...estimates.values()]);
-      if (original && Number.isFinite(best) && best >= original) {
+      if (pages.length === ctx.ws.pageCount && original && Number.isFinite(best) && best >= original) {
         warning.textContent = 'This document is already smaller than any compressed version would be — '
           + 'it is mostly text and vector graphics, which have nothing to squeeze out. Compressing it here '
           + 'would make the file larger and the text unselectable.';
@@ -101,12 +103,17 @@ const compress = {
 
     if (ctx.ws.pageCount) refreshEstimates();
     ctx.onClose(ctx.ws.on('pages', refreshEstimates));
+    scope.el.addEventListener('input', refreshEstimates);
+    scope.el.addEventListener('click', refreshEstimates);
+    ctx.onClose(() => { estimateRun++; });
 
     const run = async () => {
+      const pages = scope.resolve();
+      if (!pages?.length) return;
       const level = COMPRESS_LEVELS.find((l) => l.value === cards.value);
       const progress = progressToast('Compressing…');
       try {
-        const bytes = await buildPdf(ctx.ws, ctx.ws.pages, {
+        const bytes = await buildPdf(ctx.ws, pages, {
           forceRaster: true,
           rasterDpi: level.dpi,
           rasterMime: 'image/jpeg',
@@ -123,6 +130,7 @@ const compress = {
     };
 
     return h('div',
+      section('Pages', scope.el),
       section('Current size', h('div.stat', h('span.stat__label', 'Imported files'), currentSize)),
       section('Level', cards, hint('Estimates come from encoding a sample of your pages, not a rule of thumb.'), warning),
       section(null,

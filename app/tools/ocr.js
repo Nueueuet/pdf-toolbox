@@ -130,7 +130,8 @@ const ocr = {
       let recognised = 0;
       let skipped = 0;
       try {
-        await loadEngine((f, label) => setProgress(f * 0.1, label));
+        const { backend, model } = await loadEngine((f, label) => setProgress(f * 0.1, label));
+        status.textContent = `Engine: ${model}, running locally on the ${backend === 'GPU' ? 'graphics card' : 'processor'}. Nothing is uploaded.`;
 
         for (const page of pages) {
           if (abort.signal.aborted) break;

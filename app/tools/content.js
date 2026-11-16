@@ -9,7 +9,7 @@ import { makeAnnot, applyMark } from '../core/annots.js';
 import { readableRuns, coloursOf } from '../core/retype.js';
 import { COUNTER_KINDS, fillCounter, hasCounter, fillDate } from '../core/counter.js';
 import { parseRange } from '../util/ranges.js';
-import { pageScope } from './organize.js';
+import { pageScope, selectionRange } from './organize.js';
 import { toast } from '../ui/toast.js';
 import { confirmDialog, modal } from '../ui/modal.js';
 import * as storage from '../core/storage.js';
@@ -156,6 +156,59 @@ const PEN_WIDTHS = [
   { value: '8', label: 'Marker — 8 pt' },
 ];
 
+function inkPanel(ctx, highlighter = false) {
+    const colourCss = value => { const el = document.createElement('i'); el.style.color = value; return el.style.color; };
+    const key = highlighter ? 'highlighter' : 'pen';
+    ctx.app.inkPresets ??= {};
+    const current = ctx.app.inkPresets[key] ?? {};
+    const color = colorInput({ value: current.color ?? (highlighter ? '#ffeb3b' : '#111827'), onchange: () => apply() });
+    const widths = highlighter
+      ? [8, 14, 22, 32].map(value => ({ value: String(value), label: `${value} pt` }))
+      : PEN_WIDTHS;
+    const width = select({ value: String(current.width ?? (highlighter ? 14 : 2)), options: widths, onchange: () => apply() });
+    const opacity = slider({ value: (current.opacity ?? (highlighter ? .4 : 1)) * 100, min: 10, max: 100, step: 1, format: (v) => `${v}%`, oninput: () => apply() });
+    const erase = checkbox({ label: 'Eraser', checked: false, onchange: () => apply() });
+    const eraseMode = select({ value: current.eraseMode ?? 'whole', options: [
+      { value: 'whole', label: 'Rub out whole strokes' }, { value: 'partial', label: 'Rub out touched parts' },
+    ], onchange: () => apply() });
+    eraseMode.setAttribute('aria-label', 'Eraser mode');
+    const eraseSize = select({value: String(current.eraseSize ?? 16), options: [8,16,32].map(n => ({value:String(n),label:n+' pt'})), onchange: () => apply()});
+    eraseSize.setAttribute('aria-label', 'Eraser size');
+    const palette = h('div.ink-palette');
+    for (const [name, value] of [['Black','#111827'],['Blue','#2563eb'],['Red','#dc2626'],['Green','#16a34a'],['Orange','#f97316'],['Purple','#9333ea'],['Yellow','#ffeb3b'],['White','#ffffff']]) {
+      palette.append(h('button.ink-swatch', { type: 'button', title: name, 'aria-label': name,
+        style: { background: value }, onclick: () => { color.value = value; erase.checked = false; apply(); } }));
+    }
+    const apply = () => {
+      const style = {
+        color: color.value,
+        width: Number(width.value),
+        opacity: opacity.value / 100,
+        blendMode: highlighter ? 'Multiply' : 'Normal',
+        erase: erase.checked, eraseMode: eraseMode.value, eraseSize: Number(eraseSize.value),
+      };
+      ctx.app.inkPresets[key] = style;
+      for (const swatch of palette.children) swatch.setAttribute('aria-pressed', String(swatch.style.backgroundColor === colourCss(color.value)));
+      eraseMode.disabled = eraseSize.disabled = !erase.checked;
+      ctx.editor.setInkStyle?.(style);
+      ctx.app.viewer?.root.classList.toggle('is-erasing', erase.checked);
+    };
+    apply();
+    ctx.onClose(() => {
+      ctx.app.viewer?.root.classList.remove('is-erasing');
+      ctx.editor.setInkStyle?.({ erase: false });
+    });
+    return h('div', section(highlighter ? 'Highlighter' : 'Pen',
+      palette,
+      h('div.grid2', field('Colour', color), field(highlighter ? 'Width' : 'Nib', width)),
+      field('Opacity', opacity),
+      erase, field('Eraser mode', eraseMode), field('Eraser size', eraseSize),
+      hint(highlighter
+        ? 'Drag across text to highlight it. Text stays readable. Ctrl+Z removes the last mark.'
+        : 'Draw anywhere, including over text boxes. Hold the end of a stroke still to straighten it; keep holding to adjust the line. Ctrl+Z undoes a stroke or eraser gesture.'),
+    ));
+}
+
 const pen = {
   id: 'pen',
   label: 'Pen',
@@ -164,46 +217,14 @@ const pen = {
   editorMode: 'ink',
   icon: 'M12 19l7-7a2.83 2.83 0 0 0-4-4l-7 7-1 5 5-1Z M15 6l3 3 M3 21h6',
   blurb: 'Write on the page by hand. Draw with the mouse, a pen or a finger.',
-  panel(ctx) {
-    const color = colorInput({ value: '#111827', onchange: () => apply() });
-    const width = select({ value: '2', options: PEN_WIDTHS, onchange: () => apply() });
-    const opacity = slider({ value: 100, min: 10, max: 100, step: 1, format: (v) => `${v}%`, oninput: () => apply() });
-    /*
-     * Rubbing out takes the whole stroke, not the part under the pointer.
-     *
-     * A stroke is what was made in one movement, which is also what a person
-     * means by "that one" — and taking a bite out of the middle of a line would
-     * mean splitting it in two, which is a lot of machinery for something an
-     * undo does better.
-     */
-    const erase = checkbox({ label: 'Rub out whole strokes', checked: false, onchange: () => apply() });
+  panel: ctx => inkPanel(ctx),
+};
 
-    const style = () => ({
-      color: color.value,
-      width: Number(width.value) || 2,
-      opacity: (opacity.valueAsNumber ?? 100) / 100,
-      erase: erase.checked,
-    });
-
-    const apply = () => {
-      ctx.editor.setInkStyle?.(style());
-      ctx.app.viewer?.root.classList.toggle('is-erasing', erase.checked);
-    };
-    apply();
-    ctx.onClose(() => {
-      ctx.app.viewer?.root.classList.remove('is-erasing');
-      ctx.editor.setInkStyle?.({ erase: false });
-    });
-
-    return h('div',
-      section('Pen',
-        h('div.grid2', field('Colour', color), field('Nib', width)),
-        field('Opacity', opacity, 'Below full it reads as a highlighter'),
-        erase,
-        hint('Draw on the page to write. Each stroke is one step, so Ctrl+Z takes back the last one.'),
-      ),
-    );
-  },
+const highlighter = {
+  id: 'highlighter', label: 'Highlighter', group: 'Content', mode: 'viewer', editorMode: 'ink',
+  icon: 'M9 11l7-8 5 5-8 7-4-4Z M9 11l-3 3 4 4 3-3 M6 14l-3 6 7-2 M3 22h18',
+  blurb: 'Highlight text with a transparent marker. Choose its colour, width and opacity.',
+  panel: ctx => inkPanel(ctx, true),
 };
 
 // ------------------------------------------------------------------- write
@@ -213,9 +234,9 @@ const write = {
   label: 'Write',
   group: 'Content',
   mode: 'viewer',
-  editorMode: 'select',
+  editorMode: 'write',
   icon: 'M12 20h9 M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z',
-  blurb: 'Add text boxes. Drag to move, pull the handles to resize, double-click to type.',
+  blurb: 'Click the page and start typing. The text box grows around your text.',
   panel(ctx) {
     const props = textProperties(ctx, {
       onEdit: (annot) => {
@@ -227,15 +248,15 @@ const write = {
     ctx.onSelectAnnot((annot) => props.bind(annot));
     props.bind(ctx.editor.selectedAnnot());
 
-    const add = () => {
-      const page = ctx.currentPage();
-      if (!page) return toast('Open a page first', { tone: 'error' });
-      const annot = makeAnnot({ text: 'New text', x: 0.12, y: 0.12, w: 0.45, h: 0.1 });
-      ctx.commit('Add text', () => page.annots.push(annot), { structural: false });
+    const add = () => toast('Click on the page where you want to type.');
+    const writeAt = async (page, position) => {
+      const annot = makeAnnot({ text: '', ...position, w: .025, h: .03, padding: 0, autoSize: true });
+      await ctx.commit('Add text', () => page.annots.push(annot), { structural: false });
       ctx.editor.drawOverlay();
-      // Placeholder pre-selected, so the first keystroke replaces it.
-      ctx.editor.focusText(annot, { at: 'all' });
+      ctx.editor.focusText(annot);
     };
+    ctx.app.viewer.onWritePoint = writeAt;
+    ctx.onClose(() => { ctx.app.viewer.onWritePoint = null; });
 
     /**
      * Takes a run of the page's own text and makes it editable.
@@ -298,7 +319,7 @@ const write = {
         title: 'Copy text box to pages',
         width: 420,
         render: (close) => {
-          const input = textInput({ value: 'all', placeholder: 'all, or 1-10, or 1,4,10' });
+          const input = textInput({ value: selectionRange(ctx), placeholder: 'all, or 1-10, or 1,4,10' });
           const start = textInput({ value: '1', placeholder: '1' });
           const step = numberInput({ value: 1, min: 1, max: 999 });
           const preview = h('p.modal__text.modal__text--muted');
@@ -405,7 +426,7 @@ const write = {
     };
 
     return h('div',
-      section(null, buttonRow(primary('Add text box', { onclick: add }))),
+      section(null, buttonRow(primary('Click to add text', { onclick: add }))),
       section('The page’s own text',
         buttonRow(button('Take over some text…', { onclick: retype })),
         hint('Covers a run of the page’s text and puts an editable box in its place, at the same position, size and colour. The letters are redrawn in the nearest standard font: the original is embedded in the file as only the characters it already uses, so nothing new can be typed in it.'),
@@ -522,9 +543,9 @@ const stamps = {
       // the document for it flickers, and re-centres the view under the stamp.
       ctx.commit(`Insert ${stamp.name}`, () => page.annots.push(annot), { structural: false });
       ctx.editor.drawOverlay();
-      // A stamp arrives with its wording already right, so the caret goes to the
-      // end rather than selecting it all.
-      ctx.editor.focusText(annot, { at: 'end' });
+      // Keep the displayed wording (including dates) identical to the preview.
+      // Clicking the text later enters editing mode.
+      ctx.editor.select(annot.id);
     };
 
     const insert = (stamp) => {
@@ -534,7 +555,7 @@ const stamps = {
       if (!byClick.checked) return put(stamp, page, {});
 
       // The ghost shows the date it will land with, not the mark.
-      const preview = makeAnnot({ ...stamp.annot, text: fillDate(stamp.annot.text) });
+      const preview = makeAnnot({ ...stamp.annot });
       ctx.app.viewer.armPlacement(preview, (target, at) => {
         ctx.app.viewer.disarmPlacement();
         put(stamp, target, at);
@@ -800,4 +821,4 @@ const background = {
   },
 };
 
-export default [pen, write, stamps, watermark, background];
+export default [pen, highlighter, write, stamps, watermark, background];

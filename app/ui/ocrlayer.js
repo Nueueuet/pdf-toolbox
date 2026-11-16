@@ -1,5 +1,5 @@
 import { pageSize } from '../core/workspace.js';
-import { totalQuarter } from '../core/geometry.js';
+import { totalQuarter, orderRows } from '../core/geometry.js';
 
 /**
  * Turning about the top-left corner leaves the layer beside the page, so each
@@ -32,6 +32,41 @@ export function textLayerBox(page) {
   const quarter = totalQuarter(page);
   const turned = quarter % 180 === 90;
   return { width: turned ? h : w, height: turned ? w : h, turn: TURNS[quarter] ?? '' };
+}
+
+/**
+ * Makes each of pdf.js's text pieces as wide as the text it stands for.
+ *
+ * pdf.js stretches a piece to its width in the file by measuring the text at
+ * the screen's resolution — font size times devicePixelRatio. The browser lays
+ * the piece out at the plain font size, where a small font's letters are set
+ * on whole pixels and come out narrower. On a display scaled to 150 % a line
+ * ended two letters short of its ink, and so did its selection.
+ *
+ * Call before the layer is given recognised words: those are fitted by
+ * measurement already.
+ *
+ * @param {HTMLElement} container a `.textlayer` element
+ */
+export function fitTextWidths(container) {
+  const ratio = globalThis.devicePixelRatio || 1;
+  if (ratio === 1) return;
+  const ctx = (fitTextWidths.canvas ??= document.createElement('canvas')).getContext('2d');
+  const widthAt = (text, px, family) => {
+    ctx.font = `${px}px ${family}`;
+    return ctx.measureText(text).width;
+  };
+  for (const span of container.querySelectorAll('span')) {
+    const stretch = /scaleX\(([\d.]+)\)/.exec(span.style.transform);
+    if (!stretch || !span.textContent) continue;
+    const style = getComputedStyle(span);
+    const px = parseFloat(style.fontSize);
+    const laidOut = widthAt(span.textContent, px, style.fontFamily);
+    const measured = widthAt(span.textContent, px * ratio, style.fontFamily) / ratio;
+    if (laidOut > 0 && measured > 0) {
+      span.style.transform = span.style.transform.replace(stretch[0], `scaleX(${(Number(stretch[1]) * measured) / laidOut})`);
+    }
+  }
 }
 
 /**
@@ -78,19 +113,13 @@ export function sortIntoReadingOrder(container) {
   const origin = container.getBoundingClientRect();
   const measured = spans.map((el, index) => {
     const box = el.getBoundingClientRect();
-    return { el, index, top: box.top - origin.top, left: box.left - origin.left };
+    return { el, index, mid: box.top + box.height / 2 - origin.top, left: box.left - origin.left, height: box.height };
   });
 
-  // A line is not perfectly level — glyphs of different sizes sit on the same
-  // baseline at slightly different tops — so anything within a fraction of the
-  // page counts as the same line and is ordered across instead. Taken from the
-  // page height so it holds at any zoom.
-  const SAME_LINE = Math.max(2, origin.height * 0.006);
-  measured.sort((a, b) => {
-    if (Math.abs(a.top - b.top) > SAME_LINE) return a.top - b.top;
-    if (a.left !== b.left) return a.left - b.left;
-    return a.index - b.index;
-  });
+  // Lines are told apart by their middles, not their tops: a handwritten figure
+  // is boxed twice as tall as the print beside it, so its top sits a line
+  // higher while its middle is where the line is.
+  const rows = orderRows(measured);
 
   /*
    * The line breaks are rebuilt rather than carried along.
@@ -104,13 +133,9 @@ export function sortIntoReadingOrder(container) {
   for (const br of container.querySelectorAll('br')) br.remove();
 
   const tail = container.querySelector('.endOfContent');
-  let previousTop = null;
-  for (const { el, top } of measured) {
-    if (previousTop !== null && top - previousTop > SAME_LINE) {
-      container.appendChild(document.createElement('br'));
-    }
-    container.appendChild(el);
-    previousTop = top;
+  for (const [number, row] of rows.entries()) {
+    if (number > 0) container.appendChild(document.createElement('br'));
+    for (const { el } of row) container.appendChild(el);
   }
   // The marker pdf.js uses to extend a selection past the last span belongs at
   // the end, wherever it started.
@@ -183,16 +208,8 @@ export function appendOcrText(container, page, displayWidth, displayHeight, quar
 }
 
 /** Recognised words as readable lines, for copying whole pages at once. */
-export function ocrLines(page, tolerance = 0.012) {
-  const words = [...(page.ocr?.words ?? [])].filter((w) => w.text?.trim());
-  if (words.length === 0) return [];
-
-  words.sort((a, b) => a.y - b.y || a.x - b.x);
-  const lines = [];
-  for (const word of words) {
-    const line = lines.find((l) => Math.abs(l.y - word.y) <= tolerance);
-    if (line) line.words.push(word);
-    else lines.push({ y: word.y, words: [word] });
-  }
-  return lines.map((line) => line.words.sort((a, b) => a.x - b.x).map((w) => w.text).join(' '));
+export function ocrLines(page) {
+  const words = (page.ocr?.words ?? []).filter((w) => w.text?.trim());
+  return orderRows(words.map((w, index) => ({ text: w.text, index, left: w.x, mid: w.y + w.h / 2, height: w.h })))
+    .map((row) => row.map((w) => w.text).join(' '));
 }

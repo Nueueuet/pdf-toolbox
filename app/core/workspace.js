@@ -14,6 +14,8 @@
  *   so that history snapshots stay small.
  */
 import { openDocument, isPasswordError } from './pdfjs.js';
+import { releaseAll } from './parsecache.js';
+import { LAYOUT_KEY, unpackLayout } from './layout.js';
 import { uid, baseName } from '../util/format.js';
 
 export class Workspace extends EventTarget {
@@ -21,6 +23,12 @@ export class Workspace extends EventTarget {
     super();
     /** @type {Map<string, Source>} */
     this.sources = new Map();
+    /**
+     * Names for file groups that no longer have a source of their own: the
+     * pieces a merged document was made of, read back from the saved file.
+     * @type {Map<string, string>}
+     */
+    this.fileNames = new Map();
     /** @type {Page[]} */
     this.pages = [];
     /** @type {Page[]} pages removed by the Remove tool, recoverable */
@@ -41,6 +49,31 @@ export class Workspace extends EventTarget {
     this.history = [];
     this.future = [];
     this.busy = null;
+    this.documentEpoch = 0;
+    this.savedState = this.documentState();
+  }
+
+  /** Only document content counts; selection, zoom and automatic OCR analysis do not. */
+  documentState() {
+    return JSON.stringify({ name: this.name, cuts: this.cutList(), pages: this.pages.map(p => ({
+      srcId: p.srcId, srcIndex: p.srcIndex, base: p.base, rotate: p.rotate,
+      angle: p.angle, crop: p.crop, annots: p.annots, bg: p.bg,
+      rasterId: p.rasterId, flipX: !!p.flipX, flipY: !!p.flipY,
+      stripAnnots: !!p.meta?.stripAnnots, words: p.ocr?.words ?? [],
+    })) });
+  }
+
+  get hasUnsavedChanges() { return this.documentState() !== this.savedState; }
+
+  captureSaveState(pages, { includeAnnots = true, includeOcr = true } = {}) {
+    if (pages.length !== this.pages.length || pages.some((p, i) => p.id !== this.pages[i].id)
+      || (!includeAnnots && pages.some(p => p.annots.length))
+      || (!includeOcr && pages.some(p => p.ocr?.words?.length))) return null;
+    return { epoch: this.documentEpoch, state: this.documentState() };
+  }
+
+  markSaved(snapshot) {
+    if (snapshot && snapshot.epoch === this.documentEpoch) this.savedState = snapshot.state;
   }
 
   // ---------------------------------------------------------------- importing
@@ -55,6 +88,7 @@ export class Workspace extends EventTarget {
   async addFiles(files, askPassword = async () => null) {
     const results = [];
     const before = this.pages.length;
+    const firstImport = this.sources.size === 0;
 
     for (const file of [...files]) {
       try {
@@ -74,6 +108,11 @@ export class Workspace extends EventTarget {
         this.name = baseName(first?.name);
       }
       this.#snapshotBaseline();
+      // Opening one existing PDF is not an edit. Combining files or importing
+      // an image creates a new PDF which still needs saving.
+      if (firstImport && this.sources.size === 1 && [...this.sources.values()][0].kind === 'pdf') {
+        this.savedState = this.documentState();
+      }
       this.emit('pages');
     }
     return results;
@@ -106,17 +145,61 @@ export class Workspace extends EventTarget {
     };
     this.sources.set(source.id, source);
 
+    const made = [];
     for (let i = 0; i < doc.numPages; i++) {
       const pdfPage = await doc.getPage(i + 1);
       const [x0, y0, x1, y1] = pdfPage.view;
-      this.pages.push(makePage(source.id, i, {
+      const page = makePage(source.id, i, {
         w: Math.abs(x1 - x0),
         h: Math.abs(y1 - y0),
         rotate: normalizeQuarter(pdfPage.rotate),
-      }));
+      });
+      made.push(page);
+      this.pages.push(page);
     }
 
+    await this.#restoreLayout(doc, made);
+
     return { file: file.name, ok: true, pages: doc.numPages, encrypted: Boolean(password) };
+  }
+
+  /**
+   * Puts back the file boundaries a merged document was saved with.
+   *
+   * A document made here of four letters carries, invisibly, the note that its
+   * twelve pages were four files. Opening it again would otherwise show one
+   * document of twelve pages and no way to move a letter as a letter.
+   *
+   * Nothing here is trusted: the note may have been written by an older version,
+   * edited by another tool, or belong to a file whose pages have since been
+   * added to or removed. It is used only when it still accounts for exactly the
+   * pages that are there; otherwise the document opens as the plain one it also
+   * is.
+   */
+  async #restoreLayout(doc, pages) {
+    let packed;
+    try {
+      const meta = await doc.getMetadata();
+      packed = meta?.info?.Custom?.[LAYOUT_KEY];
+    } catch {
+      return;
+    }
+
+    const groups = unpackLayout(packed);
+    if (!groups) return;
+    if (groups.reduce((n, g) => n + g.count, 0) !== pages.length) return;
+
+    let at = 0;
+    for (const group of groups) {
+      // An id of its own per group, so that two parts of the same original file
+      // stay apart and the Files view keeps them in the order they were saved.
+      const id = uid('file');
+      this.fileNames.set(id, group.name);
+      for (let i = 0; i < group.count; i++) {
+        pages[at].fileId = id;
+        at += 1;
+      }
+    }
   }
 
   async #addImage(file) {
@@ -180,10 +263,28 @@ export class Workspace extends EventTarget {
    *   document for it costs a visible flicker and, worse, throws the view back
    *   to the middle of the page just as somebody was working at its edge.
    */
-  async commit(label, mutate, { structural = true } = {}) {
+  async commit(label, mutate, { structural = true, remapCuts = true } = {}) {
     const before = this.#cloneState();
     await mutate();
-    this.history.push({ label, state: before });
+    // Cuts belong to the parts on either side, not to an obsolete page number.
+    // A mutation that explicitly updates cuts (e.g. sheet layout) owns its mapping.
+    if (structural && remapCuts && JSON.stringify([...this.cuts]) === JSON.stringify(before.cuts)) {
+      const parts = new Map();
+      let part = 0;
+      before.pages.forEach((page, i) => {
+        parts.set(page.id, part);
+        if (before.cuts.includes(i + 1)) part++;
+      });
+      const nextCuts = [];
+      let previous;
+      for (const [i, page] of this.pages.entries()) {
+        const current = parts.get(page.id) ?? previous;
+        if (i && current != null && previous != null && current !== previous) nextCuts.push(i);
+        previous = current;
+      }
+      this.cuts = new Set(nextCuts);
+    }
+    this.history.push({ label, state: before, structural });
     if (this.history.length > 60) this.history.shift();
     this.future.length = 0;
     this.emit('pages', { structural });
@@ -201,18 +302,18 @@ export class Workspace extends EventTarget {
   undo() {
     const entry = this.history.pop();
     if (!entry) return;
-    this.future.push({ label: entry.label, state: this.#cloneState() });
+    this.future.push({ label: entry.label, state: this.#cloneState(), structural: entry.structural });
     this.#applyState(entry.state);
-    this.emit('pages');
+    this.emit('pages', { structural: entry.structural !== false });
     this.emit('history');
   }
 
   redo() {
     const entry = this.future.pop();
     if (!entry) return;
-    this.history.push({ label: entry.label, state: this.#cloneState() });
+    this.history.push({ label: entry.label, state: this.#cloneState(), structural: entry.structural });
     this.#applyState(entry.state);
-    this.emit('pages');
+    this.emit('pages', { structural: entry.structural !== false });
     this.emit('history');
   }
 
@@ -315,13 +416,30 @@ export class Workspace extends EventTarget {
    */
   fileGroups() {
     const groups = new Map();
-    for (const page of this.pages) {
-      if (!groups.has(page.srcId)) {
-        groups.set(page.srcId, { srcId: page.srcId, source: this.sources.get(page.srcId), pages: [] });
+    let part = 0;
+    for (const [index, page] of this.pages.entries()) {
+      const fileId = page.fileId ?? page.srcId;
+      const key = `${fileId}:${part}`;
+      if (!groups.has(key)) {
+        groups.set(key, { id: key, srcId: fileId, part,
+          source: this.sources.get(fileId), pages: [] });
       }
-      groups.get(page.srcId).pages.push(page);
+      groups.get(key).pages.push(page);
+      if (this.cuts.has(index + 1)) part++;
     }
-    return [...groups.values()];
+    const result = [...groups.values()];
+    const counts = new Map();
+    const seen = new Map();
+    for (const group of result) counts.set(group.srcId, (counts.get(group.srcId) ?? 0) + 1);
+    for (const group of result) {
+      const number = (seen.get(group.srcId) ?? 0) + 1;
+      seen.set(group.srcId, number);
+      // A group read back from a merged file has no source of its own, only the
+      // name it was saved under.
+      const name = group.source?.name ?? this.fileNames.get(group.srcId) ?? 'document.pdf';
+      group.name = counts.get(group.srcId) > 1 ? `${baseName(name)} - part ${number}.pdf` : name;
+    }
+    return result;
   }
 
   /**
@@ -329,19 +447,18 @@ export class Workspace extends EventTarget {
    * file. Pages of a file need not be contiguous after page-level edits, so the
    * block is gathered first and re-inserted in one piece.
    */
-  moveFile(srcId, targetSrcId, after = false) {
-    if (srcId === targetSrcId) return;
-    const moving = this.pages.filter((p) => p.srcId === srcId);
-    if (moving.length === 0) return;
-
-    const rest = this.pages.filter((p) => p.srcId !== srcId);
-    const targetIndexes = rest
-      .map((p, i) => (p.srcId === targetSrcId ? i : -1))
-      .filter((i) => i >= 0);
-    if (targetIndexes.length === 0) return;
-
-    const at = after ? targetIndexes[targetIndexes.length - 1] + 1 : targetIndexes[0];
-    this.pages = [...rest.slice(0, at), ...moving, ...rest.slice(at)];
+  moveFile(groupId, targetGroupId, after = false) {
+    if (groupId === targetGroupId) return;
+    const groups = this.fileGroups();
+    const moving = groups.find((g) => g.id === groupId);
+    const target = groups.find((g) => g.id === targetGroupId);
+    if (!moving || !target) return;
+    const ids = new Set(moving.pages.map((p) => p.id));
+    const targetIds = new Set(target.pages.map((p) => p.id));
+    const rest = this.pages.filter((p) => !ids.has(p.id));
+    const positions = rest.map((p, i) => targetIds.has(p.id) ? i : -1).filter((i) => i >= 0);
+    const at = after ? positions.at(-1) + 1 : positions[0];
+    this.pages = [...rest.slice(0, at), ...moving.pages, ...rest.slice(at)];
   }
 
   // ------------------------------------------------------------------ rasters
@@ -375,8 +492,12 @@ export class Workspace extends EventTarget {
 
   reset() {
     for (const id of [...this.rasters.keys()]) this.releaseRaster(id);
+    // Let go of the held page instructions before their documents go, so that
+    // nothing is left holding on to a document that is being closed.
+    releaseAll();
     for (const source of this.sources.values()) source.doc?.destroy?.();
     this.sources.clear();
+    this.fileNames.clear();
     this.pages = [];
     this.removed = [];
     this.cuts.clear();
@@ -384,6 +505,8 @@ export class Workspace extends EventTarget {
     this.history = [];
     this.future = [];
     this.name = 'document';
+    this.documentEpoch++;
+    this.savedState = this.documentState();
     this.emit('pages');
     this.emit('history');
   }
@@ -410,6 +533,8 @@ export function makePage(srcId, srcIndex, base) {
 function clonePage(page) {
   return {
     ...page,
+    ...(page.sheetPages ? { sheetPages: page.sheetPages.map(clonePage) } : {}),
+    ...(page.manualSheet ? { manualSheet: structuredClone(page.manualSheet) } : {}),
     base: { ...page.base },
     crop: page.crop ? { ...page.crop } : null,
     bg: page.bg ? { ...page.bg } : null,

@@ -8,7 +8,9 @@
  * decision.
  */
 import { h } from '../util/dom.js';
-import { section, field, hint, button, buttonRow, select, radioCards } from '../ui/controls.js';
+import { section, field, hint, button, buttonRow, select, radioCards, checkbox } from '../ui/controls.js';
+import { ZOOM_STEPS } from '../ui/pageviewer.js';
+import { wireZoomInput, zoomLabel } from '../ui/zoom.js';
 import * as storage from '../core/storage.js';
 
 const SETTINGS_KEY = 'viewer';
@@ -22,6 +24,7 @@ export async function loadViewerSettings() {
   return {
     layout: layouts.includes(saved.layout) ? saved.layout : DEFAULT_LAYOUT,
     zoom: typeof saved.zoom === 'number' ? saved.zoom : null,
+    scrollChangesPage: saved.scrollChangesPage === true,
   };
 }
 
@@ -35,7 +38,7 @@ const viewer = {
   group: 'Read',
   mode: 'viewer',
   icon: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
-  blurb: 'Read the document. Zoom in, drag the page around, and scroll from one page to the next.',
+  blurb: 'Read the document. Zoom in, drag the page around, and choose how scrolling behaves.',
   panel(ctx) {
     const view = ctx.app.viewer;
 
@@ -52,26 +55,30 @@ const viewer = {
         {
           value: 'single',
           label: 'Single page',
-          description: 'One page fills the window. The arrows at the sides turn to the next, '
-            + 'and so does the wheel once the whole sheet is visible.',
+          description: 'One page fills the window. Use the arrows to change pages. Scrolling stays on this page by default.',
         },
       ],
       onchange: (value) => {
         view.setLayout(value);
+        scrollTurn.hidden = value !== 'single';
         ctx.app.persistViewerSettings();
       },
     });
+
+    const scrollTurn = checkbox({
+      label: 'Allow scrolling to change pages', checked: view.scrollChangesPage,
+      onchange: (checked) => {
+        view.scrollChangesPage = checked;
+        ctx.app.persistViewerSettings();
+      },
+    });
+    scrollTurn.hidden = view.layout !== 'single';
 
     const zoomLevel = select({
       value: 'fit',
       options: [
         { value: 'fit', label: 'Fit the window' },
-        { value: '0.5', label: '50%' },
-        { value: '0.75', label: '75%' },
-        { value: '1', label: '100%' },
-        { value: '1.5', label: '150%' },
-        { value: '2', label: '200%' },
-        { value: '4', label: '400%' },
+        ...ZOOM_STEPS.map((value) => ({ value: String(value), label: `${value * 100}%` })),
       ],
       onchange: (value) => {
         view.setZoom(value === 'fit' ? null : Number(value));
@@ -81,11 +88,18 @@ const viewer = {
 
     // Kept in step when the zoom is changed from the wheel or the keyboard.
     const syncZoom = (zoom, isFit) => {
+      for (const option of zoomLevel.querySelectorAll('[data-current]')) option.remove();
+      if (!isFit && ![...zoomLevel.options].some((option) => option.value === String(zoom))) {
+        zoomLevel.appendChild(h('option', { value: String(zoom), dataset: { current: 'true' } }, zoomLabel(zoom)));
+      }
       zoomLevel.value = isFit ? 'fit' : String(zoom);
-      if (!isFit && zoomLevel.value !== String(zoom)) zoomLevel.value = 'fit';
-      readout.textContent = `${Math.round(zoom * 100)}%`;
+      syncReadout(zoom);
     };
-    const readout = h('span.viewer__zoomvalue', '100%');
+    const readout = h('input.viewer__zoomvalue', { 'aria-label': 'Viewer zoom (%)' });
+    const syncReadout = wireZoomInput(readout, {
+      getZoom: () => view.effectiveZoom(),
+      setZoom: zoom => { view.setZoom(zoom); ctx.app.persistViewerSettings(); },
+    });
     ctx.app.onViewerZoom = syncZoom;
     ctx.onClose(() => { ctx.app.onViewerZoom = null; });
     syncZoom(view.effectiveZoom(), view.zoom === null);
@@ -100,7 +114,7 @@ const viewer = {
         field(null, zoomLevel),
         buttonRow(button('Fit the window', { onclick: () => { view.setZoom(null); ctx.app.persistViewerSettings(); } })),
       ),
-      section('Page layout', layout,
+      section('Page layout', layout, scrollTurn,
         hint('Remembered for next time.'),
       ),
       section('Moving around',

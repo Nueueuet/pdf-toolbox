@@ -1,7 +1,10 @@
 import viewer from './viewer.js';
+import search from './search.js';
 import save from './save.js';
 import print from './print.js';
 import organize from './organize.js';
+import sheets from './sheets.js';
+import resize from './resize.js';
 import optimize from './optimize.js';
 import content from './content.js';
 import convert from './convert.js';
@@ -14,13 +17,9 @@ import security from './security.js';
  * rather than sending the user to a separate page per feature.
  */
 /** Viewer comes first: reading a document precedes changing it. */
-export const TOOLS = [...viewer, ...save, ...print, ...organize, ...optimize, ...content, ...convert, ...ocr, ...security];
+export const TOOLS = [...viewer, ...search, ...save, ...print, ...organize, ...sheets, ...resize, ...optimize, ...content, ...convert, ...ocr, ...security];
 
 /** The tool a freshly opened document lands in. */
 export const DEFAULT_TOOL = 'viewer';
 
 export const GROUPS = [...new Set(TOOLS.map((tool) => tool.group))];
-
-export function toolById(id) {
-  return TOOLS.find((tool) => tool.id === id) ?? null;
-}

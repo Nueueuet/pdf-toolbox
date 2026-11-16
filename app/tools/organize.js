@@ -8,6 +8,7 @@ import { parseRange, formatRange } from '../util/ranges.js';
 import { buildPdf } from '../core/export.js';
 import { saveMany } from '../core/download.js';
 import { renderPageCanvas } from '../core/render.js';
+import { findBlankPages } from '../core/blankpages.js';
 import { normalizeQuarter } from '../core/workspace.js';
 import { normalizeCrop, composeCrop } from '../core/geometry.js';
 import { baseName } from '../util/format.js';
@@ -17,29 +18,25 @@ import { progressToast, toast } from '../ui/toast.js';
 /**
  * Shared "which pages?" control.
  *
- * It says "all", always, and nothing changes that by itself.
- *
- * It used to open on whatever was selected, which sounds helpful and is not:
- * clicking a page in the overview to look at it selects it, and every tool
- * opened afterwards then quietly proposed to work on that one page. Saving a
- * document of nine pages wrote one, and said so only in small type. A default
- * that changes behind you is worse than a default that is sometimes wrong.
- *
- * What is selected is still one press away, and named — see the button below.
+ * Tools follow the page selection until the user enters a range. Save opts out
+ * and starts at all. With no selected pages, the default covers the document.
  */
-function pageScope(ctx, { label = 'Pages' } = {}) {
-  const control = rangeField({ value: 'all' });
+function pageScope(ctx, { label = 'Pages', defaultScope = 'selection' } = {}) {
+  let followSelection = defaultScope === 'selection';
+  const control = rangeField({ value: followSelection ? selectionRange(ctx) : 'all' });
 
   const resolve = () => {
+    if (followSelection) control.value = selectionRange(ctx);
     const { pages, error } = parseRange(control.value, ctx.ws.pageCount);
     control.setError(error);
     return error ? null : ctx.ws.pagesByNumbers(pages);
   };
-  control.addEventListener('input', resolve);
+  control.addEventListener('input', () => { followSelection = false; resolve(); });
 
   const useSelection = button('', {
     onclick: () => {
-      control.value = formatRange([...ctx.ws.selection].map((id) => ctx.ws.indexOf(id) + 1));
+      followSelection = true;
+      control.value = selectionRange(ctx);
       control.setError(null);
       resolve();
     },
@@ -51,16 +48,24 @@ function pageScope(ctx, { label = 'Pages' } = {}) {
     useSelection.hidden = count === 0;
     useSelection.textContent = `Use the ${count} ${count === 1 ? 'page' : 'pages'} selected`;
   };
-  syncOffer();
-  ctx.onClose(ctx.ws.on('selection', syncOffer));
-
-  return {
-    el: h('div',
+  const el = h('div',
       field(label, control, 'Type “all” for the whole document, or a range: 1-10 · 1,4,10 · odd · last'),
       useSelection,
-    ),
-    resolve,
-  };
+    );
+  syncOffer();
+  ctx.onClose(ctx.ws.on('selection', () => {
+    syncOffer();
+    if (followSelection) {
+      resolve();
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }));
+  return { el, resolve };
+}
+
+export function selectionRange(ctx) {
+  const numbers = [...ctx.ws.selection].map((id) => ctx.ws.indexOf(id) + 1).filter((n) => n > 0);
+  return numbers.length ? formatRange(numbers) : 'all';
 }
 
 // ------------------------------------------------------------------- merge
@@ -121,6 +126,7 @@ const merge = {
   blurb: 'Combine files into one PDF. Drag pages to reorder, or right-click a page to type an exact position.',
   panel(ctx) {
     const list = h('div.filelist');
+    const scope = pageScope(ctx, { label: 'Pages to merge' });
 
     const outputName = textInput({
       value: baseName(ctx.ws.name),
@@ -213,10 +219,14 @@ const merge = {
         hint('Drag any page in the grid to move it. Right-click → “Move to position…” to type a page number instead. Select several pages first to move them as a block.'),
       ),
       section('Output',
+        scope.el,
         // The same name the title bar carries, offered where the saving happens
         // so it does not have to be hunted for at the top of the window.
         withExtension(field('File name', outputName), outputName),
-        buttonRow(primary('Merge & save', { onclick: () => ctx.app.exportCurrent() })),
+        buttonRow(primary('Merge & save', { onclick: () => {
+          const pages = scope.resolve();
+          if (pages?.length) ctx.app.exportCurrent(pages);
+        } })),
       ),
     );
   },
@@ -235,6 +245,7 @@ const split = {
   blurb: 'Cut the document into several files. Add as many cut points as you like — they are all applied at once.',
   panel(ctx) {
     const cutsInput = rangeField({ value: '' });
+    const scope = pageScope(ctx, { label: 'Pages to split & save' });
     const cutsField = field('Cut after page', cutsInput, 'One or more page numbers. “3, 7” makes three files.');
     const preview = h('div.partlist');
     const everyN = numberInput({ value: 1, min: 1, max: 999 });
@@ -333,12 +344,18 @@ const split = {
 
     const renderPreview = () => {
       clear(preview);
+      const selected = scope.resolve();
+      if (!selected) return;
+      const ids = new Set(selected.map((p) => p.id));
       const ranges = ctx.ws.splitRanges();
       if (ranges.length < 2) {
         preview.appendChild(hint('Add at least one cut point to split the document.'));
         return;
       }
       ranges.forEach(([from, to], index) => {
+        const numbers = ctx.ws.pages.slice(from - 1, to)
+          .filter((p) => ids.has(p.id)).map((p) => ctx.ws.indexOf(p.id) + 1);
+        if (!numbers.length) return;
         const keep = h('input.partrow__keep', {
           type: 'checkbox',
           checked: !skipped.has(index),
@@ -374,7 +391,7 @@ const split = {
           keep,
           name,
           h('span.partrow__ext', '.pdf'),
-          h('span.partrow__meta', from === to ? `page ${from}` : `pages ${from}–${to}`),
+          h('span.partrow__meta', `pages ${formatRange(numbers)}`),
         );
         preview.appendChild(row);
       });
@@ -421,6 +438,8 @@ const split = {
     }
 
     cutsInput.addEventListener('input', pushToWorkspace);
+    scope.el.addEventListener('input', renderPreview);
+    scope.el.addEventListener('click', renderPreview);
     ctx.onClose(ctx.ws.on('cuts', pullFromWorkspace));
     ctx.onClose(ctx.ws.on('pages', pullFromWorkspace));
     pullFromWorkspace();
@@ -434,6 +453,9 @@ const split = {
 
     const run = async () => {
       const ranges = ctx.ws.splitRanges();
+      const selected = scope.resolve();
+      if (!selected?.length) return;
+      const ids = new Set(selected.map((p) => p.id));
       if (ranges.length < 2) {
         return toast('Add at least one cut point first', { tone: 'error' });
       }
@@ -444,7 +466,8 @@ const split = {
        * "bild 3" whether or not parts one and two are being saved. Filtering the
        * list first and counting again would quietly rename everything.
        */
-      const wanted = ranges.filter((_, index) => !skipped.has(index));
+      const wanted = ranges.filter(([from, to], index) => !skipped.has(index)
+        && ctx.ws.pages.slice(from - 1, to).some((p) => ids.has(p.id)));
       if (wanted.length === 0) {
         return toast('No parts ticked — nothing to save', { tone: 'error' });
       }
@@ -457,8 +480,9 @@ const split = {
         let done = 0;
         for (const [index, [from, to]] of result.ranges.entries()) {
           if (skipped.has(index)) continue;
+          const pages = ctx.ws.pages.slice(from - 1, to).filter((p) => ids.has(p.id));
+          if (!pages.length) continue;
           progress.update(done++ / wanted.length, `Part ${entries.length + 1} of ${wanted.length}`);
-          const pages = ctx.ws.pages.slice(from - 1, to);
           const bytes = await buildPdf(ctx.ws, pages, ctx.app.exportOptions());
           // Whatever the list shows is what gets saved, typed or not.
           const chosen = nameFor(index);
@@ -494,6 +518,7 @@ const split = {
 
     return h('div',
       section('Cut points',
+        scope.el,
         cutsField,
         h('div.inline',
           hint('Or cut every'), everyN, hint('pages'),
@@ -527,6 +552,23 @@ const remove = {
   blurb: 'Take pages out of the document. Removed pages are kept here so you can put them back.',
   panel(ctx) {
     const scope = pageScope(ctx, { label: 'Pages to remove' });
+    const blankScope = pageScope(ctx, { label: 'Check for blank pages', defaultScope: 'all' });
+    let checking = false;
+    const removeBlank = primary('Remove blank pages', { onclick: async () => {
+      if (checking) return;
+      const pages = blankScope.resolve();
+      if (!pages?.length) return;
+      checking = true;
+      removeBlank.disabled = true;
+      const progress = progressToast('Checking for blank pages…');
+      try {
+        const blank = await findBlankPages(ctx.ws, pages, { onProgress: (fraction, message) => progress.update(fraction, message) });
+        if (blank.length) ctx.app.removePages(blank, 'Remove blank pages');
+        progress.done(blank.length ? null : 'No blank pages found in this range');
+      } catch (err) {
+        progress.fail(`Could not remove blank pages: ${err.message}`);
+      } finally { checking = false; removeBlank.disabled = false; }
+    } });
     const bin = h('div.bin');
 
     /**
@@ -616,6 +658,8 @@ const remove = {
 
     return h('div',
       section('Remove', scope.el, buttonRow(primary('Remove pages', { onclick: run }))),
+      section('Blank pages', blankScope.el, buttonRow(removeBlank),
+        hint('Checks all pages by default. Enter a range to keep blank pages elsewhere. Pages with text, form entries or visible marks are kept. Removed pages can be restored here or with Ctrl+Z.')),
       section('Removed pages', bin),
     );
   },
@@ -744,29 +788,8 @@ const crop = {
   icon: 'M6 2v14a2 2 0 0 0 2 2h14 M2 6h14a2 2 0 0 1 2 2v14',
   blurb: 'Drag the frame to choose the visible area, then apply it to this page or to a range.',
   panel(ctx) {
-    const scopeSelect = select({
-      value: 'this',
-      options: [
-        { value: 'this', label: 'Only this page' },
-        { value: 'all', label: 'Every page' },
-        { value: 'range', label: 'Specific pages…' },
-      ],
-    });
-    const range = rangeField({ value: '1-1' });
-    const rangeField_ = field('Pages', range, 'Examples: 1-10 · 1,4,10');
-    rangeField_.style.display = 'none';
-    scopeSelect.addEventListener('change', () => {
-      rangeField_.style.display = scopeSelect.value === 'range' ? '' : 'none';
-    });
-
-    const targets = () => {
-      const current = ctx.currentPage();
-      if (scopeSelect.value === 'this') return current ? [current] : [];
-      if (scopeSelect.value === 'all') return [...ctx.ws.pages];
-      const { pages, error } = parseRange(range.value, ctx.ws.pageCount);
-      range.setError(error);
-      return error ? null : ctx.ws.pagesByNumbers(pages);
-    };
+    const scope = pageScope(ctx);
+    const targets = scope.resolve;
 
     const apply = () => {
       const box = normalizeCrop(ctx.editor.currentCrop());
@@ -797,7 +820,7 @@ const crop = {
     };
 
     return h('div',
-      section('Apply to', field(null, scopeSelect), rangeField_),
+      section('Apply to', scope.el),
       section(null,
         buttonRow(primary('Apply crop', { onclick: apply }), button('Reset', { onclick: reset })),
         hint('Cropping keeps the text selectable — it changes the visible box rather than redrawing the page.'),

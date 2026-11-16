@@ -5,6 +5,7 @@ import { buildPdf } from '../core/export.js';
 import { saveFile } from '../core/download.js';
 import { baseName } from '../util/format.js';
 import { progressToast, toast } from '../ui/toast.js';
+import { pageScope } from './organize.js';
 
 const protect = {
   id: 'protect',
@@ -14,6 +15,7 @@ const protect = {
   icon: 'M5 11h14v10H5z M8 11V7a4 4 0 0 1 8 0v4',
   blurb: 'Put a password on the file, or save a copy without one.',
   panel(ctx) {
+    const scope = pageScope(ctx);
     const userPassword = h('input.input', { type: 'password', placeholder: 'Password to open the file', autocomplete: 'new-password' });
     const confirmPassword = h('input.input', { type: 'password', placeholder: 'Repeat the password', autocomplete: 'new-password' });
     const ownerPassword = h('input.input', { type: 'password', placeholder: 'Optional — password to change permissions', autocomplete: 'new-password' });
@@ -47,13 +49,15 @@ const protect = {
     ctx.onClose(ctx.ws.on('pages', renderStatus));
 
     const lock = async () => {
+      const pages = scope.resolve();
+      if (!pages?.length) return;
       const password = userPassword.value;
       if (!password) return toast('Enter a password first', { tone: 'error' });
       if (password !== confirmPassword.value) return toast('The two passwords do not match', { tone: 'error' });
 
       const progress = progressToast('Encrypting…');
       try {
-        const bytes = await buildPdf(ctx.ws, ctx.ws.pages, {
+        const bytes = await buildPdf(ctx.ws, pages, {
           ...ctx.app.exportOptions(),
           title: ctx.ws.name,
           password: {
@@ -80,9 +84,11 @@ const protect = {
     };
 
     const unlock = async () => {
+      const pages = scope.resolve();
+      if (!pages?.length) return;
       const progress = progressToast('Saving…');
       try {
-        const bytes = await buildPdf(ctx.ws, ctx.ws.pages, {
+        const bytes = await buildPdf(ctx.ws, pages, {
           ...ctx.app.exportOptions(),
           title: ctx.ws.name,
           onProgress: (fraction, message) => progress.update(fraction, message),
@@ -96,6 +102,7 @@ const protect = {
     };
 
     return h('div',
+      section('Pages', scope.el),
       section('Files', status,
         hint('A protected file asks for its password when you add it. Once it is open here, saving produces an unprotected copy.')),
       section('Add a password',

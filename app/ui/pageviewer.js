@@ -8,30 +8,19 @@
  *
  * Panning is deliberately plain scrolling: once the page is bigger than the
  * window, the wheel, shift-wheel, a tilt wheel, the scrollbars and the keyboard
- * all work without a line of code. Only middle-drag has to be implemented, and
- * the one genuine decision — that at fit zoom the wheel turns the page instead
- * of doing nothing.
+ * work on the document. Page turns by wheel are optional in single-page mode.
  */
 import { h, clear, icon } from '../util/dom.js';
 import { renderPageCanvas, renderPageRegion, detailCeiling, viewportFor } from '../core/render.js';
 import { makeMapper, totalQuarter } from '../core/geometry.js';
 import { pageSize } from '../core/workspace.js';
-import { cssFamilyFor } from '../core/fonts.js';
-import { appendOcrText, sortIntoReadingOrder, textLayerBox } from './ocrlayer.js';
+import { appendOcrText, fitTextWidths, sortIntoReadingOrder, textLayerBox } from './ocrlayer.js';
 import { AnnotationLayer } from './annotlayer.js';
 import { wireTextSelection } from './textselect.js';
 import { TextLayer } from '../../vendor/pdf.mjs';
 
-/**
- * Zoom steps the buttons and keyboard walk through.
- *
- * Half-steps as far as 400%, because the jump from 200 straight to 300 skips
- * the range where you are actually reading something closely; past that the
- * doubling is fine, since nobody adjusts 600% by fifty.
- */
-const ZOOM_STEPS = [
-  0.25, 0.375, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 3.5, 4, 6, 8,
-];
+import { ZOOM_STEPS, nextZoom } from './zoom.js';
+export { ZOOM_STEPS } from './zoom.js';
 const MIN_ZOOM = ZOOM_STEPS[0];
 const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1];
 /** Gap between pages in continuous layout, in CSS pixels. */
@@ -39,12 +28,6 @@ const PAGE_GAP = 18;
 
 /** How far beyond the window a page is drawn, so scrolling meets a ready page. */
 const PAINT_MARGIN = 400;
-
-/**
- * How far beyond the window the detail piece reaches, in screen pixels, so that
- * nudging the page does not call for the work to be done again.
- */
-const DETAIL_MARGIN = 220;
 
 /** How many pages either side are drawn in advance when reading one at a time. */
 const PREFETCH_REACH = 2;
@@ -55,6 +38,45 @@ const PREFETCH_REACH = 2;
  * more than the sharpness is worth.
  */
 const SLOW_DRAW = 1200;
+
+/**
+ * How far beyond the window the detail piece reaches, in screen pixels, so that
+ * nudging the page does not call for the work to be done again.
+ */
+const DETAIL_MARGIN = 220;
+
+/**
+ * How many pixels of already-drawn pieces are kept.
+ *
+ * A piece is as large as the window, so this is a handful of them: forty-eight
+ * megapixels is around 190 MB of canvas, which is the most worth holding to
+ * make panning and zooming back free.
+ */
+const DETAIL_KEPT_PIXELS = 48e6;
+
+/** The zoom step that is drawn in advance: twice in is the usual next move. */
+const ZOOM_AHEAD = 2;
+
+/** How long the viewer must be idle before it works ahead. */
+const AHEAD_DELAY = 700;
+
+/**
+ * Everything about a page that changes what it looks like.
+ *
+ * A piece drawn earlier is only worth showing again if the page still looks the
+ * way it did when the piece was drawn — turning, cropping or mirroring it makes
+ * every piece of it wrong, and showing a stale one would be worse than drawing
+ * nothing.
+ */
+function pageLook(page) {
+  if (!page) return '';
+  const c = page.crop;
+  return [
+    page.rotate, page.angle ?? 0, page.flipX ? 1 : 0, page.flipY ? 1 : 0, page.rasterId ?? '',
+    page.bg ? `${page.bg.mode}:${page.bg.color ?? ''}:${page.bg.threshold ?? ''}` : '',
+    c ? `${c.left},${c.top},${c.right},${c.bottom}` : '',
+  ].join('|');
+}
 
 /** Bigger than four A4s and it is a sheet — a plan, a drawing, a poster. */
 const BIG_SHEET = 4 * 595 * 842;
@@ -86,6 +108,19 @@ function wheelPixels(value, mode, extent) {
   if (mode === 1) return value * 16;
   if (mode === 2) return value * extent;
   return value;
+}
+
+export function horizontalWheelInput(event, extent) {
+  if (event.deltaX) return { pixels: wheelPixels(event.deltaX, event.deltaMode, extent), source: 'deltaX' };
+  // Chromium keeps wheel ticks separately from the calculated scroll distance.
+  // Some Windows driver events arrive with zero distances but usable ticks.
+  // Only recover an explicitly horizontal signal; never guess a direction from
+  // a zero event or reinterpret a vertical/diagonal gesture that has distances.
+  if (!event.deltaY && !event.deltaZ && Number.isFinite(event.wheelDeltaX) && event.wheelDeltaX !== 0) {
+    return { pixels: -event.wheelDeltaX / 120 * 48, source: 'wheelDeltaX' };
+  }
+  if (event.shiftKey && event.deltaY) return { pixels: wheelPixels(event.deltaY, event.deltaMode, extent), source: 'shift+deltaY' };
+  return { pixels: 0, source: 'none' };
 }
 
 /**
@@ -199,6 +234,7 @@ export class PageViewer {
      * continuous  pages stacked, scrolling runs straight across the join
      */
     this.layout = 'single';
+    this.scrollChangesPage = false;
     this.zoom = null; // null means "fit the window"
     this.currentPageId = null;
     this.renderToken = 0;
@@ -209,7 +245,7 @@ export class PageViewer {
     this.drawing = new Set(); // page ids being drawn right now
     this.editMode = 'select';
 
-    this.scroller = h('div.viewer__scroll');
+    this.scroller = h('div.viewer__scroll', { tabindex: '0', 'aria-label': 'PDF document' });
     this.pages = h('div.viewer__pages');
     this.scroller.appendChild(this.pages);
 
@@ -263,7 +299,9 @@ export class PageViewer {
     this.offCuts?.();
     clearTimeout(this.sharpenTimer);
     clearTimeout(this.detailTimer);
+    clearTimeout(this.aheadTimer);
     clearTimeout(this.busyTimer);
+    this.detailKept = [];
     this.unwireSelection?.();
   }
 
@@ -382,33 +420,12 @@ export class PageViewer {
   }
 
   zoomBy(direction) {
-    const current = this.effectiveZoom();
-    const stops = this.zoomStops();
-    const steps = direction > 0
-      ? stops.filter((z) => z > current + 0.001)
-      : stops.filter((z) => z < current - 0.001).reverse();
-    this.setZoom(steps.length ? steps[0] : current);
+    this.setZoom(nextZoom(this.effectiveZoom(), direction));
   }
 
-  /**
-   * The round steps, plus the two sizes at which the page exactly fills the
-   * window — once across and once down.
-   *
-   * Those two are worth stopping at because they are the sizes anyone actually
-   * wants: the whole width in view, or the whole page. They are also the ones
-   * nobody could dial in by hand, being a different awkward number for every
-   * document and every window — 223% on one, 91% on the next.
-   */
+  /** Fixed increments; fit-to-window remains an explicit action. */
   zoomStops() {
-    const fit = this.fitScales();
-    const stops = [...ZOOM_STEPS];
-    for (const value of [fit.width, fit.height]) {
-      if (value >= MIN_ZOOM && value <= MAX_ZOOM
-        && !stops.some((z) => Math.abs(z - value) < 0.005)) {
-        stops.push(value);
-      }
-    }
-    return stops.sort((a, b) => a - b);
+    return [...ZOOM_STEPS];
   }
 
   /** Scales at which the page fills the window across, and down. */
@@ -592,25 +609,33 @@ export class PageViewer {
      * a box stays where it was put at any zoom.
      */
     const overlay = h('div.editor__overlay.viewer__overlay');
+    const inkBackdrop = h('div', { style: { position: 'absolute', inset: '0', pointerEvents: 'none', mixBlendMode: 'multiply' } });
     const frame = h('div.viewer__page', { dataset: { id: page.id, w: String(w), h: String(ph) } },
       h('div.viewer__canvas'),
       h('div.textlayer'),
       // Above the page and below the annotations: it is a check on what OCR
       // read, so it has to be visible over the ink it claims to describe.
       h('div.inspectlayer'),
+      inkBackdrop,
       overlay,
+      h('div.searchlayer', { 'aria-hidden': 'true' }),
       h('span.viewer__number', String(this.ws.indexOf(page.id) + 1)),
     );
 
     const layer = new AnnotationLayer({
       el: overlay,
-      handlers: this.handlers,
+      inkBackdrop,
+      handlers: { ...this.handlers,
+        onInk: (points, style) => { this.setCurrentPage(page.id); this.handlers.onInk?.(points, style); },
+        onEraseGesture: (points, style) => { this.setCurrentPage(page.id); this.handlers.onEraseGesture?.(points, style); },
+      },
       pageBox: () => {
         const box = frame.getBoundingClientRect();
         return { width: box.width, height: box.height };
       },
     });
     layer.setPage(page);
+    layer.setInkStyle(this.inkStyle ?? {});
     this.layers.set(page.id, layer);
 
     // The overlay lets clicks through so the text underneath stays selectable,
@@ -619,9 +644,42 @@ export class PageViewer {
       if (event.target.closest('.abox') || event.target.closest('.crop')) return;
       this.setCurrentPage(page.id);
       layer.select(null);
+      if (this.editMode === 'write' && !this.placement && event.button === 0) event.preventDefault();
+    });
+    frame.addEventListener('click', (event) => {
+      if (event.target.closest('.abox, .crop')) return;
+      if (this.editMode === 'write' && !this.placement && event.button === 0) {
+        event.preventDefault();
+        const rect = overlay.getBoundingClientRect();
+        this.onWritePoint?.(this.ws.pageById(page.id), { x: Math.max(0, Math.min(.98, (event.clientX - rect.left) / rect.width)),
+          y: Math.max(0, Math.min(.98, (event.clientY - rect.top) / rect.height)) });
+      }
     });
 
+    this.drawSearchMarks(frame);
     return frame;
+  }
+
+
+  setSearchHits(hits, active = -1) {
+    this.searchMarks = new Map();
+    hits.forEach((hit,index)=>{
+      const list=this.searchMarks.get(hit.pageId)??[];
+      list.push(...hit.boxes.map(box=>({box,current:index===active})));
+      this.searchMarks.set(hit.pageId,list);
+    });
+    for(const frame of this.frames.values())this.drawSearchMarks(frame);
+  }
+
+  drawSearchMarks(frame) {
+    const layer=frame.querySelector('.searchlayer');
+    if(!layer)return;
+    layer.replaceChildren();
+    for(const {box,current} of this.searchMarks?.get(frame.dataset.id)??[]) {
+      layer.append(h('span.search-hit',{class:current?'is-current':'',style:{
+        left:box.x*100+'%',top:box.y*100+'%',width:box.w*100+'%',height:box.h*100+'%'
+      }}));
+    }
   }
 
   /** The editing layer for the page being worked on. */
@@ -655,9 +713,9 @@ export class PageViewer {
 
   applyEditMode() {
     for (const [id, layer] of this.layers) {
-      // Cropping and the pen both work on one page — the one being worked on.
-      // Every other page carries on showing what it has.
-      const own = this.editMode !== 'select' && id === this.currentPageId;
+      // Writing and drawing work directly on any visible page. Only crop
+      // is restricted to the currently selected page.
+      const own = ['ink', 'write'].includes(this.editMode) || (this.editMode !== 'select' && id === this.currentPageId);
       layer.setMode(own ? this.editMode : 'select');
     }
   }
@@ -714,21 +772,12 @@ export class PageViewer {
     this.disarmPlacement();
     this.root.classList.add('is-placing');
 
-    const ghost = h('div.ghost', h('span.ghost__text', String(annot.text ?? '').split('\n')[0]));
-    Object.assign(ghost.style, {
-      width: `${annot.w * 100}%`,
-      height: `${annot.h * 100}%`,
-      background: annot.bgColor ?? 'transparent',
-      color: annot.color,
-      fontSize: `${annot.size}px`,
-      fontFamily: cssFamilyFor(annot.family),
-      border: annot.border?.width > 0 ? `${annot.border.width}px solid ${annot.border.color}` : '',
-    });
+    const ghost = this.layer.previewBox(annot);
 
     // Where the corner goes if the cursor is the middle of the stamp, which is
     // how it reads when it is stuck to the pointer.
     const corner = (event, frame) => {
-      const box = frame.getBoundingClientRect();
+      const box = frame.querySelector('.viewer__overlay').getBoundingClientRect();
       return {
         x: (event.clientX - box.left) / box.width - annot.w / 2,
         y: (event.clientY - box.top) / box.height - annot.h / 2,
@@ -746,12 +795,14 @@ export class PageViewer {
     };
 
     const onClick = (event) => {
+      if (event.button !== 0 || event.isPrimary === false) return;
       const frame = event.target.closest?.('.viewer__page');
       if (!frame) return;
       const page = this.ws.pageById(frame.dataset.id);
       if (!page) return;
       event.preventDefault();
       event.stopPropagation();
+      this.setCurrentPage(page.id);
       onPlace(page, corner(event, frame));
     };
 
@@ -812,7 +863,12 @@ export class PageViewer {
    * on; annotations elsewhere in a stack look after themselves.
    */
   setMode(mode) { this.setEditMode(mode); }
-  drawOverlay() { this.applyEditMode(); }
+  drawOverlay() {
+    // Undo replaces page objects. Rebind the overlays without replacing the
+    // existing PDF canvases, text layers, frames or scroll position.
+    for (const [id, layer] of this.layers) layer.setPage(this.ws.pageById(id));
+    this.applyEditMode();
+  }
   selectedAnnot() { return this.layer?.selectedAnnot() ?? null; }
   select(id) { this.layer?.select(id); }
   focusText(annot, opts) { this.layer?.focusText(annot, opts); }
@@ -822,7 +878,10 @@ export class PageViewer {
   syncAnnot(annot) { this.layer?.syncAnnot(annot); }
   currentCrop() { return this.layer?.currentCrop() ?? null; }
   /* The pen writes on the page in front of the reader, like everything else. */
-  setInkStyle(style) { for (const layer of this.layers.values()) layer.setInkStyle(style); }
+  setInkStyle(style) {
+    this.inkStyle = { ...this.inkStyle, ...style };
+    for (const layer of this.layers.values()) layer.setInkStyle(this.inkStyle);
+  }
   cropBox() { return this.layer?.cropBox() ?? null; }
   setCrop(crop) { this.layer?.setCrop(crop); }
 
@@ -894,11 +953,19 @@ export class PageViewer {
       // once, so a big jump in zoom does not show a blown-up picture even for a
       // moment. Smaller differences are left to the sharpening pass below.
       const drawn = Number(frame.dataset.drawnScale || 0);
-      const sheet = this.isSlow(id) || isBigSheet(this.ws.pageById(id));
+      const shown = this.ws.pageById(id);
+      const sheet = this.isSlow(id) || isBigSheet(shown);
       // Never redrawn merely for being finer than it is shown — a sheet is
       // drawn that way on purpose.
       const [up, down] = sheet ? [3, Infinity] : [1.5, 2.5];
-      if (drawn && (scale / drawn > up || drawn / scale > down)) frame.dataset.needsRedraw = '1';
+      /*
+       * And a sheet already drawn as large as memory allows cannot come out any
+       * better, however far it is zoomed: redrawing it spends the seconds and
+       * hands back the same picture. Past that point the piece drawn for what is
+       * on screen is what carries the detail.
+       */
+      const worthIt = !shown || drawingScale(shown, scale) > drawn * 1.05;
+      if (drawn && worthIt && (scale / drawn > up || drawn / scale > down)) frame.dataset.needsRedraw = '1';
 
       if (!offstage) placed.push({ id, frame, height: pageHeight });
     }
@@ -917,24 +984,6 @@ export class PageViewer {
     }
     this.root.classList.toggle('is-fit', !this.canScroll());
     this.sharpenSoon();
-  }
-
-  /**
-   * Redraws pages at the size they are actually being shown at.
-   *
-   * A bitmap drawn for one scale and shown at another is soft, and the rule that
-   * decides when to redraw during the zoom itself has to be generous or every
-   * notch of the wheel would rasterise the document again. So 100% to 150% left
-   * the 100% picture stretched over half again its size — and going on to 300%
-   * and back drew it properly, which is why it looked like zooming had to be
-   * done twice to come out sharp.
-   *
-   * Waiting for the zooming to stop is what makes it affordable: a gesture of
-   * ten notches redraws once, at the end, at the size that was settled on.
-   */
-  sharpenSoon() {
-    clearTimeout(this.sharpenTimer);
-    this.sharpenTimer = setTimeout(() => this.sharpen(), 180);
     // And the part being looked at, which is the only way a sheet too large to
     // draw finely can be read at all.
     this.detailSoon();
@@ -984,10 +1033,19 @@ export class PageViewer {
     const bottom = Math.min(box.height, view.bottom - box.top);
     if (right <= left || bottom <= top) return this.clearDetail(frame);
 
+    // What has to be covered: exactly what is on screen.
+    const need = {
+      x: left / scale,
+      y: top / scale,
+      w: (right - left) / scale,
+      h: (bottom - top) / scale,
+    };
     /*
-     * A margin either side, so a small nudge of the page does not need the work
-     * doing again — and the whole thing capped, because the piece has to obey
-     * the same budget the page does.
+     * What is drawn: that and a margin all round. The two differ on purpose. A
+     * piece drawn to the edge of the window stops covering the window the moment
+     * the page moves a single pixel, so the margin is what buys the nudging — and
+     * it only buys it if the piece drawn is larger than the piece demanded, which
+     * is the same trick the native viewers use when they pad their buffer.
      */
     const margin = DETAIL_MARGIN;
     const region = {
@@ -1011,34 +1069,167 @@ export class PageViewer {
     );
     if (fine <= drawn * 1.05) return this.clearDetail(frame);
 
+    // Something drawn earlier may already cover what is on screen, in which case
+    // showing it again costs nothing at all.
+    const ready = this.keptDetail(id, need, fine);
+    if (ready) {
+      this.showDetail(frame, ready, box, scale);
+      this.lookAhead(id, region, fine);
+      return;
+    }
+
     const token = ++this.detailToken;
     this.drawing.add(id);
     this.syncBusy();
     try {
-      const made = await renderPageRegion(this.ws, page, region, { scale: fine });
+      const made = await renderPageRegion(this.ws, page, region, { scale: fine, yielding: true });
       if (!made || token !== this.detailToken || !frame.isConnected) return;
-      made.canvas.className = 'viewer__detail';
-      Object.assign(made.canvas.style, {
-        left: `${(region.x / box.width) * 100 * scale}%`,
-        top: `${(region.y / box.height) * 100 * scale}%`,
-        width: `${(region.w / box.width) * 100 * scale}%`,
-        height: `${(region.h / box.height) * 100 * scale}%`,
-      });
-      this.clearDetail(frame);
-      frame.querySelector('.viewer__canvas').appendChild(made.canvas);
-      frame.dataset.detailScale = String(fine / dpr);
+      const kept = this.keepDetail(id, region, fine, made.canvas);
+      this.showDetail(frame, kept, box, scale);
     } catch (err) {
       if (err?.name !== 'RenderingCancelledException') console.error('viewer detail failed', err);
     } finally {
       this.drawing.delete(id);
       this.syncBusy();
+      this.lookAhead(id, region, fine);
     }
+  }
+
+  /**
+   * Puts a piece on the page, taking the previous one away in the same breath.
+   *
+   * In that order on purpose: a page that is blanked first and filled in after
+   * flickers, and the native viewers do not. Measured on Brave, zooming a plan
+   * from 28% to 300% leaves the old picture up untouched for 78 ms and then
+   * swaps it in one go — no blank, no coarse stand-in.
+   */
+  showDetail(frame, kept, box, scale) {
+    const canvas = kept.canvas;
+    canvas.className = 'viewer__detail';
+    Object.assign(canvas.style, {
+      left: `${(kept.x / box.width) * 100 * scale}%`,
+      top: `${(kept.y / box.height) * 100 * scale}%`,
+      width: `${(kept.w / box.width) * 100 * scale}%`,
+      height: `${(kept.h / box.height) * 100 * scale}%`,
+    });
+    const holder = frame.querySelector('.viewer__canvas');
+    if (canvas.parentNode !== holder) {
+      this.clearDetail(frame);
+      holder.appendChild(canvas);
+    }
+    frame.dataset.detailScale = String(kept.scale / (window.devicePixelRatio || 1));
+  }
+
+  /**
+   * Keeps pieces that have been drawn, so that coming back to one is free.
+   *
+   * This is where most of the waiting went. Every nudge of the scrollbar threw
+   * the finished piece away and paid for it again, and panning across a plan and
+   * back cost the full drawing twice. The native viewers never redraw a pixel
+   * they already have: scrolling there copies the picture across and draws only
+   * the strip that came into view.
+   *
+   * Held by pixels rather than by count, because a piece is as large as the
+   * window and a few of them are a hundred megabytes.
+   */
+  keepDetail(id, region, scale, canvas) {
+    const kept = { id, sig: pageLook(this.ws.pageById(id)), x: region.x, y: region.y, w: region.w, h: region.h, scale, canvas };
+    this.detailKept = (this.detailKept ?? []).filter((e) => e.canvas !== canvas);
+    this.detailKept.unshift(kept);
+
+    let pixels = 0;
+    this.detailKept = this.detailKept.filter((e) => {
+      pixels += e.canvas.width * e.canvas.height;
+      // The one on screen is never dropped, whatever the budget says.
+      return pixels <= DETAIL_KEPT_PIXELS || e === kept;
+    });
+    return kept;
+  }
+
+  /**
+   * A piece already drawn that covers this one and is no coarser.
+   *
+   * The "no coarser" is the rule the native viewer uses for its cached image
+   * decodes too: a picture bigger than you need can be shown smaller, a picture
+   * smaller than you need cannot be shown bigger without going soft.
+   */
+  keptDetail(id, region, scale) {
+    const sig = pageLook(this.ws.pageById(id));
+    return (this.detailKept ?? []).find((e) => e.id === id
+      && e.sig === sig
+      && e.scale >= scale * 0.95
+      && e.x <= region.x + 0.5 && e.y <= region.y + 0.5
+      && e.x + e.w >= region.x + region.w - 0.5
+      && e.y + e.h >= region.y + region.h - 0.5);
+  }
+
+  /**
+   * Draws the next step in while nothing else is happening.
+   *
+   * Zooming in is the one move whose destination can be guessed: the step after
+   * this one, around the middle of what is being looked at. Drawn in advance it
+   * is already waiting when the zoom arrives, which is the difference between
+   * "drawing…" and nothing to wait for.
+   *
+   * Unlike everything else here this is work nobody asked for, so it only ever
+   * runs when the viewer is otherwise idle, never for a page still being drawn,
+   * and never when it would not fit in what is kept.
+   */
+  lookAhead(id, region, scale) {
+    clearTimeout(this.aheadTimer);
+    this.aheadTimer = setTimeout(async () => {
+      if (this.drawing.size || id !== this.currentPageId) return;
+      const page = this.ws.pageById(id);
+      if (!page) return;
+
+      // The step after this one, over the middle half of what is on screen.
+      const next = scale * ZOOM_AHEAD;
+      const wanted = {
+        x: region.x + region.w / 4,
+        y: region.y + region.h / 4,
+        w: region.w / 2,
+        h: region.h / 2,
+      };
+      const ceiling = Math.min(
+        Math.sqrt(PIXEL_BUDGET / Math.max(1, wanted.w * wanted.h)),
+        detailCeiling(this.ws, page),
+        8,
+      );
+      if (next > ceiling) return;
+      if (this.keptDetail(id, wanted, next)) return;
+
+      try {
+        const made = await renderPageRegion(this.ws, page, wanted, { scale: next, yielding: true });
+        // Only worth keeping if nothing has moved on in the meantime.
+        if (made && id === this.currentPageId) this.keepDetail(id, wanted, next, made.canvas);
+      } catch (err) {
+        if (err?.name !== 'RenderingCancelledException') console.error('viewer look-ahead failed', err);
+      }
+    }, AHEAD_DELAY);
   }
 
   /** Takes the detail away, for when the page beneath it is good enough again. */
   clearDetail(frame) {
     frame?.querySelector('.viewer__detail')?.remove();
     if (frame) delete frame.dataset.detailScale;
+  }
+
+  /**
+   * Redraws pages at the size they are actually being shown at.
+   *
+   * A bitmap drawn for one scale and shown at another is soft, and the rule that
+   * decides when to redraw during the zoom itself has to be generous or every
+   * notch of the wheel would rasterise the document again. So 100% to 150% left
+   * the 100% picture stretched over half again its size — and going on to 300%
+   * and back drew it properly, which is why it looked like zooming had to be
+   * done twice to come out sharp.
+   *
+   * Waiting for the zooming to stop is what makes it affordable: a gesture of
+   * ten notches redraws once, at the end, at the size that was settled on.
+   */
+  sharpenSoon() {
+    clearTimeout(this.sharpenTimer);
+    this.sharpenTimer = setTimeout(() => this.sharpen(), 180);
   }
 
   sharpen() {
@@ -1064,7 +1255,7 @@ export class PageViewer {
        * drawn at the largest size that fits in memory is already at its ceiling:
        * asking again spends the seconds, puts "drawing" in the bar, and hands
        * back exactly the same picture. What that page needs is the part being
-       * looked at drawn on its own, which is the pass below.
+       * looked at drawn on its own, which is the pass above.
        */
       if (drawingScale(page, scale) <= drawn * 1.05) continue;
       // Pages out of view are left alone — they are redrawn when they come into
@@ -1136,6 +1327,9 @@ export class PageViewer {
       const { canvas } = await renderPageCanvas(this.ws, page, {
         scale: pixelScale,
         withAnnots: false,
+        // Someone is sitting in front of this one, so it gives the window a turn
+        // between slices rather than holding it for the whole drawing.
+        yielding: true,
       });
       if (token !== this.renderToken || !frame.isConnected) return;
 
@@ -1219,6 +1413,7 @@ export class PageViewer {
         viewport: pdfPage.getViewport({ scale: 1, rotation: totalQuarter(page) }),
       }).render();
     }
+    fitTextWidths(layer);
     if (hasOcr) appendOcrText(layer, page, mapper.displayWidth, mapper.displayHeight, totalQuarter(page));
     // Last, so recognised words take their place among the rest rather than
     // being tacked on after everything.
@@ -1391,34 +1586,56 @@ export class PageViewer {
   // ------------------------------------------------------------------ input
 
   wireWheel() {
-    this.scroller.addEventListener('wheel', (event) => {
+    // Some mouse drivers address horizontal scrolling to the focused control.
+    // A click on selectable page text must keep that focus on the scroll area.
+    this.scroller.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || event.target.closest('input, textarea, select, button, a, [contenteditable="true"]')) return;
+      this.scroller.focus({ preventScroll: true });
+    }, { capture: true });
+    this.scroller.addEventListener('pointerenter', () => {
+      // Windows mouse drivers may send horizontal scrolling to the focused
+      // control after a toolbar click. Restore the scroll target on return.
+      if (!document.querySelector('.backdrop.is-in')
+        && !document.activeElement?.matches('input, textarea, select, [contenteditable="true"]')) {
+        this.scroller.focus({ preventScroll: true });
+      }
+    });
+    window.addEventListener('wheel', (event) => {
+      if (this.root.hidden || !this.root.getClientRects().length || document.querySelector('.backdrop.is-in')) return;
+      const path = event.composedPath();
+      const windowTarget = [window, document, document.body, document.documentElement].includes(event.target);
+      const focusedDocument = this.scroller.contains(document.activeElement);
+      const horizontalInput = horizontalWheelInput(event, this.scroller.clientWidth);
+      const horizontal = horizontalInput.source !== 'none' || event.shiftKey;
+      // The thumb wheel can target the last clicked toolbar control or body,
+      // not the page under the pointer. Do not discard those horizontal events.
+      if (!path.includes(this.root) && !(windowTarget && focusedDocument) && !horizontal) return;
+      if (horizontal && !path.includes(this.root)) {
+        const ownScroller = path.find(node => node instanceof HTMLElement
+          && node !== document.body && node !== document.documentElement
+          && node.scrollWidth > node.clientWidth + 2
+          && /auto|scroll/.test(getComputedStyle(node).overflowX));
+        if (ownScroller) return;
+      }
       // Ctrl or the pinch gesture zooms, as everywhere else.
       if (event.ctrlKey || event.metaKey) {
         event.preventDefault();
-        this.zoomBy(event.deltaY < 0 ? 1 : -1);
+        if (event.deltaY !== 0) this.zoomBy(event.deltaY < 0 ? 1 : -1);
         return;
       }
 
-      const canScrollSideways = this.scroller.scrollWidth > this.scroller.clientWidth + 2;
-
-      // Shift turns a vertical wheel into a horizontal one. Browsers do this for
-      // ordinary scrollers already, but not once the content fits vertically.
-      if (event.shiftKey && event.deltaX === 0 && canScrollSideways) {
+      // Handle every horizontal signal, including mixed-axis events and Shift.
+      // Do not let a side wheel turn pages at a vertical edge.
+      if (horizontal) {
         event.preventDefault();
-        this.scroller.scrollLeft += wheelPixels(event.deltaY, event.deltaMode, this.scroller.clientHeight);
-        return;
-      }
-
-      /*
-       * A tilt wheel moves the page sideways, and only sideways — the same thing
-       * Shift and the wheel do. It never turns the page: tilting is a way of
-       * looking along a wide sheet, and having it jump to the next page at the
-       * margin would take the document away mid-sentence.
-       */
-      if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
-        if (!canScrollSideways) return;
-        event.preventDefault();
-        this.scroller.scrollLeft += wheelPixels(event.deltaX, event.deltaMode, this.scroller.clientWidth);
+        const dx = horizontalInput.pixels;
+        this.wheelRemainderX = (this.wheelRemainderX ?? 0) + dx;
+        const movement = Math.trunc(this.wheelRemainderX);
+        this.wheelRemainderX -= movement;
+        this.scroller.scrollLeft += movement;
+        if (!event.shiftKey && event.deltaY) {
+          this.scroller.scrollTop += wheelPixels(event.deltaY, event.deltaMode, this.scroller.clientHeight);
+        }
         return;
       }
 
@@ -1427,7 +1644,7 @@ export class PageViewer {
        * would otherwise do nothing at all. Turning the page is what the gesture
        * means at that point.
        */
-      if (this.layout === 'single' && !this.canScroll() && Math.abs(event.deltaY) > 0) {
+      if (this.layout === 'single' && this.scrollChangesPage && !this.canScroll() && Math.abs(event.deltaY) > 0) {
         event.preventDefault();
         const now = performance.now();
         // Trackpads emit a stream of small deltas; one page per gesture.
@@ -1437,7 +1654,7 @@ export class PageViewer {
       }
 
       // In single layout, scrolling past the end moves on to the next page.
-      if (this.layout === 'single') {
+      if (this.layout === 'single' && this.scrollChangesPage) {
         const atBottom = this.scroller.scrollTop + this.scroller.clientHeight >= this.scroller.scrollHeight - 2;
         const atTop = this.scroller.scrollTop <= 2;
         const now = performance.now();
@@ -1449,7 +1666,7 @@ export class PageViewer {
           }
         }
       }
-    }, { passive: false });
+    }, { passive: false, capture: true });
   }
 
   /** Middle button held down drags the page around, like a hand tool. */
