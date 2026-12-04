@@ -58,8 +58,17 @@ async function loadTf(manifest) {
       script.onerror = () => reject(new Error('Could not load TensorFlow.js'));
       document.head.appendChild(script);
     }).then(async (tf) => {
+      // A script stopped by the security policy still fires `load`, leaving a
+      // half-built global behind. Say so instead of failing later on `tf.ready`.
+      if (typeof tf?.ready !== 'function') {
+        throw new Error('TensorFlow.js could not start. Reload the extension and try again.');
+      }
       await tf.ready();
       return tf;
+    }).catch((err) => {
+      // A failed load must not be remembered forever: the next attempt retries.
+      tfPromise = null;
+      throw err;
     });
   }
   return tfPromise;

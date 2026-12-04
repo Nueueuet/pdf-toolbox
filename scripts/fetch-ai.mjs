@@ -38,9 +38,35 @@ await mkdir(aiDir, { recursive: true });
 
 console.log('vendoring the AI upscaler (this pulls a few MB)');
 
+/**
+ * Strips the two places where the bundle falls back to `Function(…)` to reach
+ * the global object.
+ *
+ * The extension's security policy forbids eval, and the browser refuses those
+ * calls — which left a half-initialised `tf` object and made AI upscaling fail
+ * silently. Both fallbacks are only there for ancient browsers: the bundle runs
+ * in a modern one, where `globalThis` is exactly what they would have returned.
+ */
+async function patchTfjs(file) {
+  let source = await readFile(file, 'utf8');
+  const sites = [
+    ['||Function("return this")()', '||globalThis'],
+    ['catch(e){Function("r","regeneratorRuntime = r")(t)}', 'catch(e){globalThis.regeneratorRuntime=t}'],
+  ];
+  for (const [from, to] of sites) {
+    if (source.split(from).length !== 2) {
+      throw new Error(`tf.min.js changed: expected one ${from} — check whether the eval fallback moved`);
+    }
+    source = source.replace(from, to);
+  }
+  const note = '/* PDF Toolbox: no eval, so the extension security policy cannot block it (see core/upscale.js). */\n';
+  await writeFile(file, note + source);
+}
+
 const tfjs = await download('@tensorflow/tfjs');
 await cp(path.join(tfjs.dir, 'dist', 'tf.min.js'), path.join(aiDir, 'tf.min.js'));
-console.log(`  ok  @tensorflow/tfjs@${tfjs.version}`);
+await patchTfjs(path.join(aiDir, 'tf.min.js'));
+console.log(`  ok  @tensorflow/tfjs@${tfjs.version} (eval fallbacks removed)`);
 
 const esrgan = await download('@upscalerjs/esrgan-slim');
 const models = {};
