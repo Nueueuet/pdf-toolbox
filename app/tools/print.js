@@ -87,7 +87,7 @@ const print = {
     const color = select({ value: 'color', options: [{ value: 'color', label: 'Color' }, { value: 'gray', label: 'Grayscale' }] });
     const quality = select({ value: 'original', options: [
       { value: 'original', label: 'Original vector quality' },
-      ...[150, 300, 600].map((n) => ({ value: String(n), label: `${n} dpi image quality` })),
+      ...[150, 300, 600, 1200].map((n) => ({ value: String(n), label: `${n} dpi image quality` })),
     ] });
     const summary = hint('');
     const scalingNote = hint('');
@@ -137,10 +137,13 @@ const print = {
           grayscale: exactPrint ? false : color.value === 'gray',
           dpi: exactPrint || quality.value === 'original' ? null : Number(quality.value),
         });
-        if (savePreview) await saveFile(result.bytes, `${ctx.ws.name} print.pdf`);
-        else if (exactPrint) {
+        if (savePreview) {
+          await saveFile(result.bytes, `${ctx.ws.name} print.pdf`);
+          progress.done('Saved the print preview PDF');
+        } else if (exactPrint) {
+          let printed;
           try {
-            await printAtPageSize(result.bytes, {
+            printed = await printAtPageSize(result.bytes, {
               dpi: quality.value === 'original' ? null : Number(quality.value),
               grayscale: color.value === 'gray',
               onProgress: (fraction, message) => progress.update(fraction, message),
@@ -151,8 +154,13 @@ const print = {
             console.warn('Could not draw the sheets for the print dialog, using the PDF instead.', err);
             await printBytes(result.bytes);
           }
-        } else await printBytes(result.bytes);
-        progress.done(savePreview ? 'Saved the print preview PDF' : `Opened print dialog · ${result.pageCount} printed sides`);
+          progress.done(printed
+            ? `Opened print dialog · ${result.pageCount} printed sides · ${Math.round(Math.min(...printed.sheets.map((sheet) => sheet.dpi)))} dpi`
+            : `Opened print dialog · ${result.pageCount} printed sides`);
+        } else {
+          await printBytes(result.bytes);
+          progress.done(`Opened print dialog · ${result.pageCount} printed sides`);
+        }
       } catch (err) {
         console.error(err);
         progress.fail(`Printing failed: ${err.message}`);
@@ -172,7 +180,7 @@ const print = {
         hint('By default, each page prints exactly as arranged in the document, including landscape sheets. Pages already combined stay combined; leave pages per sheet at 1. Automatic orientation uses landscape when combining more pages here.')),
       section('Scale', field('Scaling', scaling), percentageField, field('Margins (mm)', margin), scalingNote),
       section('Color & quality', field('Color', color), field('Quality', quality),
-        hint('The dialog prints sharp images; original quality picks the highest resolution that suits the sheet (up to 600 dpi). A saved preview PDF stays vector unless an image quality is chosen; grayscale is applied either way.')),
+        hint('The dialog prints sharp images; original quality picks the highest resolution that suits the sheet, up to 1200 dpi. Very large sheets and long jobs use less so the browser can still draw them. A saved preview PDF stays vector unless an image quality is chosen; grayscale is applied either way.')),
       section('Printer settings', hint('Choose the printer, copies and one-sided or two-sided printing (long or short edge) in the browser print dialog.')),
       section(null,
         summary,

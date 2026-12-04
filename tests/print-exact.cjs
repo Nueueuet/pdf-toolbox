@@ -55,10 +55,28 @@ const server = http.createServer((req, res) => {
       check(sizes === '148x210 100x150', `The drawn sheets keep their own sizes (${sizes})`);
       check(made.html.includes('size: 148mm 210mm') && made.html.includes('size: 100mm 150mm'), 'Each size gets its own paper rule');
       check((made.html.match(/class="sheet /g) || []).length === 2, 'One printable page per sheet');
-      check(made.sheets.every((s) => s.url.startsWith('blob:')), 'Sheets are handed over as images');
+      check(made.sheets.every((s) => s.tiles.every((t) => t.url.startsWith('blob:'))), 'Sheets are handed over as images');
+      check(made.sheets.every((s) => s.dpi === 1200), 'Small sheets are drawn at 1200 dpi');
+      const tileCounts = made.sheets.map((s) => s.tiles.length).join(',');
+      check(tileCounts === '6,4', `Large sheets are split into tiles (${tileCounts})`);
+      check(makeTilesFit(made.sheets), 'Tiles cover their sheet without a gap');
+      check((made.html.match(/<img /g) || []).length === 10, 'Every tile is on the print page');
       check(snapToStandard(209.99, 297).join('x') === '210x297', 'A nearly-A4 sheet is printed as A4');
       check(snapToStandard(296.9, 210.2).join('x') === '297x210', 'A nearly-A4 landscape sheet keeps its orientation');
       check(snapToStandard(100, 150).join('x') === '100x150', 'A truly unusual size stays as it is');
+
+      function makeTilesFit(sheets) {
+        for (const sheet of sheets) {
+          const lefts = new Set(sheet.tiles.map((t) => Math.round(t.left * 1000)));
+          const tops = new Set(sheet.tiles.map((t) => Math.round(t.top * 1000)));
+          if (!lefts.has(0) || !tops.has(0)) return false;
+          const right = Math.max(...sheet.tiles.map((t) => t.left + t.width));
+          const bottom = Math.max(...sheet.tiles.map((t) => t.top + t.height));
+          if (right < sheet.width - 0.01 || bottom < sheet.height - 0.01) return false;
+          if (right > sheet.width + 0.2 || bottom > sheet.height + 0.2) return false;
+        }
+        return true;
+      }
 
       let seen = null;
       await printAtPageSize(printPdf.bytes, {
@@ -71,7 +89,7 @@ const server = http.createServer((req, res) => {
           };
         },
       });
-      check(seen && seen.count === 2 && seen.sheets === 2, 'The print frame holds both sheets');
+      check(seen && seen.count === 10 && seen.sheets === 2, 'The print frame holds both sheets, tiled');
       check(seen.widths.every((width) => width > 500), 'The print images are drawn at a sharp resolution');
 
       return { checks, html: made.html };
@@ -90,7 +108,7 @@ const server = http.createServer((req, res) => {
       const text = document.querySelector('.toast .toast__text')?.textContent ?? '';
       return text.includes('printed sides') ? text : false;
     }, null, { timeout: 90_000 })).jsonValue();
-    if (!toast.includes('2 printed sides')) throw new Error(`Panel reported: ${toast}`);
+    if (!toast.includes('2 printed sides') || !toast.includes('1200 dpi')) throw new Error(`Panel reported: ${toast}`);
     result.push('The Print button builds the sheets and hands them to the dialog');
 
     await page.evaluate(() => {

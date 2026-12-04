@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "PDF Toolbox",
-  "version": "0.9.79",
-  "version_name": "0.9.79",
+  "version": "0.9.80",
+  "version_name": "0.9.80",
   "description": "Merge, split, compress, convert, sign and edit PDF files — entirely on your own machine.",
   "minimum_chrome_version": "116",
 
