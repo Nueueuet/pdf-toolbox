@@ -8,7 +8,7 @@ import { parseRange, formatRange } from '../util/ranges.js';
 import { buildPdf } from '../core/export.js';
 import { saveMany } from '../core/download.js';
 import { renderPageCanvas } from '../core/render.js';
-import { findBlankPages } from '../core/blankpages.js';
+import { findBlankPages, BLANK_MODES } from '../core/blankpages.js';
 import { normalizeQuarter } from '../core/workspace.js';
 import { normalizeCrop, composeCrop } from '../core/geometry.js';
 import { baseName } from '../util/format.js';
@@ -553,6 +553,7 @@ const remove = {
   panel(ctx) {
     const scope = pageScope(ctx, { label: 'Pages to remove' });
     const blankScope = pageScope(ctx, { label: 'Check for blank pages', defaultScope: 'all' });
+    const blankMode = select({ options: BLANK_MODES, value: 'colour' });
     let checking = false;
     const removeBlank = primary('Remove blank pages', { onclick: async () => {
       if (checking) return;
@@ -562,7 +563,10 @@ const remove = {
       removeBlank.disabled = true;
       const progress = progressToast('Checking for blank pages…');
       try {
-        const blank = await findBlankPages(ctx.ws, pages, { onProgress: (fraction, message) => progress.update(fraction, message) });
+        const blank = await findBlankPages(ctx.ws, pages, {
+          mode: blankMode.value,
+          onProgress: (fraction, message) => progress.update(fraction, message),
+        });
         if (blank.length) ctx.app.removePages(blank, 'Remove blank pages');
         progress.done(blank.length ? null : 'No blank pages found in this range');
       } catch (err) {
@@ -658,8 +662,11 @@ const remove = {
 
     return h('div',
       section('Remove', scope.el, buttonRow(primary('Remove pages', { onclick: run }))),
-      section('Blank pages', blankScope.el, buttonRow(removeBlank),
-        hint('Checks all pages by default. Enter a range to keep blank pages elsewhere. Pages with text, form entries or visible marks are kept. Removed pages can be restored here or with Ctrl+Z.')),
+      section('Blank pages',
+        blankScope.el,
+        field('Count as blank', blankMode, 'A page showing one even colour — white, black, grey or a solid colour — counts as blank and goes. Choose “white” to keep coloured pages and remove only white or nearly white ones.'),
+        buttonRow(removeBlank),
+        hint('Checks all pages by default. Enter a range to keep blank pages elsewhere. Pages with text, form entries, pictures or marks are kept; loose specks and scan noise on an otherwise even page are not content. Removed pages can be restored here or with Ctrl+Z.')),
       section('Removed pages', bin),
     );
   },

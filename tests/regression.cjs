@@ -579,9 +579,11 @@ const server = http.createServer((req, res) => {
       await ws.commit('Keep note', () => {});
       ws.toggleCut(3);
       const blank = await findBlankPages(ws, ws.pages);
-      check(blank.map(p => ws.indexOf(p.id) + 1).join() === '1,3,8', 'Blank detection keeps text, fields, toolbox notes, tiny marks, faint lines, colored images and empty form outlines');
+      check(blank.map(p => ws.indexOf(p.id) + 1).join() === '1,3,5,8,9', 'Blank detection takes any single colour and keeps text, fields, notes, faint lines, pictures and form outlines');
+      const whiteOnly = await findBlankPages(ws, ws.pages, { mode: 'white' });
+      check(whiteOnly.map(p => ws.indexOf(p.id) + 1).join() === '1,3,5,8', 'White-only blank detection keeps the solid coloured page');
       const scoped = await findBlankPages(ws, ws.pages.slice(2, 8));
-      check(scoped.map(p => ws.indexOf(p.id) + 1).join() === '3,8', 'Blank detection only checks the chosen range');
+      check(scoped.map(p => ws.indexOf(p.id) + 1).join() === '3,5,8', 'Blank detection only checks the chosen range');
       let guarded = false;
       try {
         await findBlankPages(ws, [ws.pages[0]], { onProgress: fraction => { if (fraction === 0) ws.pages[0].annots.push(makeAnnot({ text: 'New content' })); } });
@@ -598,10 +600,10 @@ const server = http.createServer((req, res) => {
     result.push('Remove blank pages defaults to all independently of the normal remove selection');
     await blankScope.fill('3-8');
     await page.getByRole('button', { name: 'Remove blank pages', exact: true }).click();
-    await page.waitForFunction(() => window.pdfToolbox.ws.pageCount === 8);
+    await page.waitForFunction(() => window.pdfToolbox.ws.pageCount === 7);
     const scopedRemoval = await page.evaluate(() => {
       const ws = window.pdfToolbox.ws;
-      return ws.pages[0].srcIndex === 0 && ws.removed.map(p => p.srcIndex).join() === '2,7' && ws.cutList().join() === '2';
+      return ws.pages[0].srcIndex === 0 && ws.removed.map(p => p.srcIndex).join() === '2,4,7' && ws.cutList().join() === '2';
     });
     if (!scopedRemoval) throw new Error('Range blank removal removed protected pages or lost cut boundaries');
     result.push('Real Remove panel removes only blanks in range, retains blanks outside it and remaps cuts');
@@ -609,14 +611,14 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction(() => window.pdfToolbox.ws.pageCount === 10 && window.pdfToolbox.ws.removed.length === 0);
     result.push('Blank-page removal can be undone in one step');
     await page.evaluate(() => window.pdfToolbox.ws.redo());
-    await page.waitForFunction(() => window.pdfToolbox.ws.pageCount === 8);
+    await page.waitForFunction(() => window.pdfToolbox.ws.pageCount === 7);
     await page.getByRole('button', { name: 'Restore all', exact: true }).click();
     await page.waitForFunction(() => window.pdfToolbox.ws.pageCount === 10);
     if (!await page.evaluate(() => window.pdfToolbox.ws.pages.every((p, i) => p.srcIndex === i))) throw new Error('Restore did not retain page order');
     result.push('Blank pages can be restored from Removed pages in their original order');
     await blankScope.fill('all');
     await page.getByRole('button', { name: 'Remove blank pages', exact: true }).click();
-    await page.waitForFunction(() => window.pdfToolbox.ws.pageCount === 7);
+    await page.waitForFunction(() => window.pdfToolbox.ws.pageCount === 5);
     result.push('All-pages blank removal removes every blank and retains all content pages');
     await page.screenshot({ path: path.join(__dirname, 'output/remove-blank-pages.png') });
     await page.evaluate(() => window.pdfToolbox.selectTool('viewer'));
