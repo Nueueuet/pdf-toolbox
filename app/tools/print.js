@@ -9,6 +9,7 @@
 import { h } from '../util/dom.js';
 import { section, field, hint, primary, button, buttonRow, checkbox, select, numberInput } from '../ui/controls.js';
 import { buildPrintPdf } from '../core/printing.js';
+import { printAtPageSize } from '../core/printpage.js';
 import { PAPER_FORMATS } from '../core/resize.js';
 import { PAGES_PER_SHEET } from '../core/sheets.js';
 import { saveFile } from '../core/download.js';
@@ -82,6 +83,7 @@ const print = {
     const percentageField = field('Scale (%)', percent);
     const margin = numberInput({ value: 0, min: 0, max: 100 });
     const perSheet = select({ value: '1', options: PAGES_PER_SHEET.map((n) => ({ value: String(n), label: String(n) })) });
+    const exactSize = checkbox({ label: 'Let the dialog use the sheet size', checked: true });
     const color = select({ value: 'color', options: [{ value: 'color', label: 'Color' }, { value: 'gray', label: 'Grayscale' }] });
     const quality = select({ value: 'original', options: [
       { value: 'original', label: 'Original vector quality' },
@@ -89,6 +91,7 @@ const print = {
     ] });
     const summary = hint('');
     const scalingNote = hint('');
+    const sizeNote = hint('');
     let running = false;
     const refresh = () => {
       const pages = scope.resolve();
@@ -100,8 +103,11 @@ const print = {
       scalingNote.textContent = n > 1 ? 'Each page is fitted into its space on the sheet.'
         : scaling.value === 'fit' ? 'The complete page is fitted within the margins.'
           : 'Actual size and custom percentages can crop content that is larger than the paper.';
+      sizeNote.textContent = exactSize.checked
+        ? 'The dialog opens with this sheet size already chosen — even a size the printer does not list. Only the printer, copies and sides are left to choose. Use all pages and 1 page per sheet.'
+        : 'The dialog takes its paper sizes from the printer. Match the sheet size there, or use the system dialog to enter it. Use all pages and 1 page per sheet.';
     };
-    for (const control of [scope.el, perSheet, scaling]) {
+    for (const control of [scope.el, perSheet, scaling, exactSize]) {
       control.addEventListener('input', refresh);
       control.addEventListener('change', refresh);
       control.addEventListener('click', refresh);
@@ -117,6 +123,7 @@ const print = {
 
       const progress = progressToast('Preparing to print…');
       running = true;
+      const exactPrint = !savePreview && exactSize.checked;
       try {
         const result = await buildPrintPdf(ctx.ws, pages, {
           exportOptions: ctx.app.exportOptions(),
@@ -124,11 +131,27 @@ const print = {
           includePdfAnnots: withPdfAnnots.checked,
           paper: paper.value, orientation: orientation.value, scaling: scaling.value,
           percent: percent.valueAsNumber, margin: margin.valueAsNumber,
-          pagesPerSheet: Number(perSheet.value), grayscale: color.value === 'gray',
-          dpi: quality.value === 'original' ? null : Number(quality.value),
+          pagesPerSheet: Number(perSheet.value),
+          // The exact-size path draws the sheets itself, so it wants the vector
+          // copy and adds grayscale on its own. Saving keeps the chosen quality.
+          grayscale: exactPrint ? false : color.value === 'gray',
+          dpi: exactPrint || quality.value === 'original' ? null : Number(quality.value),
         });
         if (savePreview) await saveFile(result.bytes, `${ctx.ws.name} print.pdf`);
-        else await printBytes(result.bytes);
+        else if (exactPrint) {
+          try {
+            await printAtPageSize(result.bytes, {
+              dpi: quality.value === 'original' ? null : Number(quality.value),
+              grayscale: color.value === 'gray',
+              onProgress: (fraction, message) => progress.update(fraction, message),
+            });
+          } catch (err) {
+            // Very large sheets can exceed what the browser can draw. The PDF
+            // dialog still prints the same pages, it just asks for the paper.
+            console.warn('Could not draw the sheets for the print dialog, using the PDF instead.', err);
+            await printBytes(result.bytes);
+          }
+        } else await printBytes(result.bytes);
         progress.done(savePreview ? 'Saved the print preview PDF' : `Opened print dialog · ${result.pageCount} printed sides`);
       } catch (err) {
         console.error(err);
@@ -145,15 +168,17 @@ const print = {
         hint('Form entries and comments already contained in the PDF are included by default. Turn them off to print without those additions.')),
       section('Paper & layout', field('Paper size', paper), field('Orientation', orientation),
         field('Pages per sheet', perSheet),
+        exactSize,
         hint('By default, each page prints exactly as arranged in the document, including landscape sheets. Pages already combined stay combined; leave pages per sheet at 1. Automatic orientation uses landscape when combining more pages here.')),
       section('Scale', field('Scaling', scaling), percentageField, field('Margins (mm)', margin), scalingNote),
       section('Color & quality', field('Color', color), field('Quality', quality),
-        hint('Grayscale is rendered at the chosen DPI (300 dpi with original quality). Image quality converts this print copy to images.')),
+        hint('The dialog prints sharp images; original quality picks the highest resolution that suits the sheet (up to 600 dpi). A saved preview PDF stays vector unless an image quality is chosen; grayscale is applied either way.')),
       section('Printer settings', hint('Choose the printer, copies and one-sided or two-sided printing (long or short edge) in the browser print dialog.')),
       section(null,
         summary,
         buttonRow(primary('Print', { onclick: () => run() }), button('Save print preview', { onclick: () => run(true) })),
-        hint('In the browser dialog use all pages and 1 page per sheet. Keep the document’s orientation and match its paper size. Ctrl+P uses this panel’s settings.'),
+        sizeNote,
+        hint('Ctrl+P uses this panel’s settings.'),
       ),
     );
   },
