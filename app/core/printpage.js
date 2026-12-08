@@ -9,7 +9,6 @@
  * a PDF, so the arranged sheets are drawn once, as sharp images, and printed
  * from such a page instead of being handed over as a PDF.
  */
-import { h } from '../util/dom.js';
 import { openDocument } from './pdfjs.js';
 import { PAPER_FORMATS } from './paper.js';
 
@@ -63,16 +62,13 @@ export function snapToStandard(width, height) {
   return [width, height];
 }
 
-/**
- * An HTML page that prints each sheet at its own size.
- *
- * @param {{width: number, height: number, tiles: {url: string, left: number, top: number, width: number, height: number}[]}[]} sheets
- *   sheet sizes and tile positions in millimetres
- */
-export function printPageHtml(sheets) {
+const PRINT_ROOT_ID = 'pdf-toolbox-print';
+
+/** The @page rules and class names shared by the printable HTML and the live print. */
+function pageRules(sheets) {
   const names = new Map();
   const rules = [];
-  const sizes = [];
+  const classes = [];
   for (const sheet of sheets) {
     const width = round2(sheet.width);
     const height = round2(sheet.height);
@@ -83,14 +79,29 @@ export function printPageHtml(sheets) {
       rules.push(`@page ${name} { size: ${width}mm ${height}mm; margin: 0; }`,
         `.${name} { page: ${name}; width: ${width}mm; height: ${height}mm; }`);
     }
-    sizes.push(key);
+    classes.push(names.get(key));
   }
-  const body = sheets.map((sheet, index) => {
-    const tiles = sheet.tiles.map((tile) =>
-      `<img src="${tile.url}" style="left:${round3(tile.left)}mm;top:${round3(tile.top)}mm;`
-      + `width:${round3(tile.width)}mm;height:${round3(tile.height)}mm" alt="">`).join('');
-    return `<div class="sheet ${names.get(sizes[index])}">${tiles}</div>`;
-  }).join('');
+  return { rules, classes };
+}
+
+const sheetTilesHtml = (sheet) => sheet.tiles.map((tile) =>
+  `<img src="${tile.url}" style="left:${round3(tile.left)}mm;top:${round3(tile.top)}mm;`
+  + `width:${round3(tile.width)}mm;height:${round3(tile.height)}mm" alt="">`).join('');
+
+/**
+ * A standalone HTML page that prints each sheet at its own size.
+ *
+ * Only used for inspection and tests: the real print path adds the same layout
+ * to the application's own page, because a document printed from a frame does
+ * not carry its paper size and margins into the dialog.
+ *
+ * @param {{width: number, height: number, tiles: {url: string, left: number, top: number, width: number, height: number}[]}[]} sheets
+ *   sheet sizes and tile positions in millimetres
+ */
+export function printPageHtml(sheets) {
+  const { rules, classes } = pageRules(sheets);
+  const body = sheets.map((sheet, index) =>
+    `<div class="sheet ${classes[index]}">${sheetTilesHtml(sheet)}</div>`).join('');
   return `<!doctype html><html><head><meta charset="utf-8"><title>Print</title><style>
 html, body { margin: 0; padding: 0; background: #fff; }
 ${rules.join('\n')}
@@ -98,6 +109,56 @@ ${rules.join('\n')}
 .sheet:last-child { break-after: auto; page-break-after: auto; }
 .sheet img { position: absolute; display: block; }
 </style></head><body>${body}</body></html>`;
+}
+
+/**
+ * The style that turns the application's own page into the printed sheets.
+ *
+ * It has to be the application's page and not a frame: Chrome takes the paper
+ * size and the margins for the dialog from the top-level document, and a frame's
+ * @page rules never reach it. With the margins at zero the browser also leaves
+ * out its own header and footer.
+ */
+export function printStyle(sheets) {
+  const { rules } = pageRules(sheets);
+  return `${rules.join('\n')}
+#${PRINT_ROOT_ID} { position: absolute; left: -100000px; top: 0; }
+@media print {
+  html, body {
+    margin: 0 !important; padding: 0 !important; height: auto !important;
+    overflow: visible !important; background: #fff !important;
+  }
+  body > *:not(#${PRINT_ROOT_ID}) { display: none !important; }
+  #${PRINT_ROOT_ID} { display: block !important; position: static !important; left: auto !important; }
+  #${PRINT_ROOT_ID} .sheet {
+    position: relative; display: block; overflow: hidden;
+    break-after: page; page-break-after: always;
+  }
+  #${PRINT_ROOT_ID} .sheet:last-child { break-after: auto; page-break-after: auto; }
+  #${PRINT_ROOT_ID} .sheet img { position: absolute; display: block; }
+}`;
+}
+
+function buildPrintRoot(sheets) {
+  const { classes } = pageRules(sheets);
+  const root = document.createElement('div');
+  root.id = PRINT_ROOT_ID;
+  sheets.forEach((sheet, index) => {
+    const page = document.createElement('div');
+    page.className = `sheet ${classes[index]}`;
+    for (const tile of sheet.tiles) {
+      const image = new Image();
+      image.alt = '';
+      image.src = tile.url;
+      image.style.left = `${round3(tile.left)}mm`;
+      image.style.top = `${round3(tile.top)}mm`;
+      image.style.width = `${round3(tile.width)}mm`;
+      image.style.height = `${round3(tile.height)}mm`;
+      page.appendChild(image);
+    }
+    root.appendChild(page);
+  });
+  return root;
 }
 
 /**
@@ -182,37 +243,48 @@ export async function buildPrintDocument(bytes, { dpi = null, grayscale = false,
 /**
  * Hands the drawn sheets to the browser's print dialog.
  *
- * The frame must stay alive while the dialog holds the document; taking it away
- * straight after `print()` leaves the dialog printing from nothing.
+ * The sheets are added to the application's own page and that page is printed,
+ * rather than a frame: Chrome takes the paper size and the margins for the
+ * dialog from the top-level document. With the margins at zero it also leaves
+ * out its own header and footer. The page stays as it is until the dialog
+ * closes (`afterprint`), because the dialog holds a live view of it.
  *
  * @param {Uint8Array} bytes the arranged print PDF
- * @param {{dpi?: number|null, grayscale?: boolean, onProgress?: Function, send?: (frame: HTMLIFrameElement) => void}} opts
+ * @param {{dpi?: number|null, grayscale?: boolean, onProgress?: Function, send?: () => void}} opts
  */
-export async function printAtPageSize(bytes, { dpi = null, grayscale = false, onProgress, send = (frame) => frame.contentWindow.print() } = {}) {
-  const { html, sheets } = await buildPrintDocument(bytes, { dpi, grayscale, onProgress });
-  const frame = h('iframe.printframe', { 'aria-hidden': 'true', srcdoc: html });
-  const loaded = new Promise((resolve, reject) => {
-    frame.addEventListener('load', resolve, { once: true });
-    frame.addEventListener('error', () => reject(new Error('The print page could not be built.')), { once: true });
-  });
-  document.body.appendChild(frame);
-  const dispose = () => {
-    frame.remove();
+export async function printAtPageSize(bytes, { dpi = null, grayscale = false, onProgress, send = () => window.print() } = {}) {
+  const { sheets } = await buildPrintDocument(bytes, { dpi, grayscale, onProgress });
+  const style = document.createElement('style');
+  style.id = `${PRINT_ROOT_ID}-style`;
+  style.textContent = printStyle(sheets);
+  const root = buildPrintRoot(sheets);
+  const previousTitle = document.title;
+  document.head.appendChild(style);
+  document.body.appendChild(root);
+
+  let cleaned = false;
+  const timer = setTimeout(restore, 120_000);
+  function restore() {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(timer);
+    document.title = previousTitle;
+    root.remove();
+    style.remove();
     for (const sheet of sheets) for (const tile of sheet.tiles) URL.revokeObjectURL(tile.url);
-  };
+  }
+
   try {
-    await loaded;
-    const images = [...frame.contentDocument.images];
+    const images = [...root.querySelectorAll('img')];
     await Promise.all(images.map((image) => image.decode?.().catch(() => {})));
     if (images.some((image) => !image.naturalWidth)) throw new Error('A page could not be drawn for printing.');
-    send(frame);
-    return { frame, sheets };
+    // The browser's header would otherwise carry the application's name.
+    document.title = '';
+    window.addEventListener('afterprint', restore, { once: true });
+    send();
+    return { sheets, root, style, restore };
   } catch (err) {
-    dispose();
+    restore();
     throw err;
-  } finally {
-    // Long enough for any dialog to have been answered, and harmless if it has
-    // not: the dialog holds its own copy of what it is printing.
-    setTimeout(dispose, 120_000);
   }
 }

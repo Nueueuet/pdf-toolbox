@@ -79,22 +79,38 @@ const server = http.createServer((req, res) => {
       }
 
       let seen = null;
-      await printAtPageSize(printPdf.bytes, {
-        send: (frame) => {
-          const images = [...frame.contentDocument.images];
-          seen = {
-            count: images.length,
-            widths: images.map((image) => image.naturalWidth),
-            sheets: frame.contentDocument.querySelectorAll('.sheet').length,
-          };
-        },
-      });
-      check(seen && seen.count === 10 && seen.sheets === 2, 'The print frame holds both sheets, tiled');
+      await printAtPageSize(printPdf.bytes, { send: () => {} });
+      const root = document.getElementById('pdf-toolbox-print');
+      const images = [...root.querySelectorAll('img')];
+      seen = {
+        count: images.length,
+        widths: images.map((image) => image.naturalWidth),
+        sheets: root.querySelectorAll('.sheet').length,
+      };
+      check(seen && seen.count === 10 && seen.sheets === 2, 'The print page holds both sheets, tiled');
       check(seen.widths.every((width) => width > 500), 'The print images are drawn at a sharp resolution');
 
       return { checks, html: made.html };
     });
     result.push(...built.checks);
+
+    // The application's own page, with the print layout in it, must really print
+    // at those sizes — that is what the dialog receives now.
+    const printed = await page.pdf({ preferCSSPageSize: true, printBackground: true });
+    const sizes = await page.evaluate(async (data) => {
+      const { PDFDocument } = await import('../vendor/pdf-lib.esm.js');
+      const pdf = await PDFDocument.load(new Uint8Array(data));
+      return pdf.getPages().map((p) => { const s = p.getSize(); return [s.width, s.height]; });
+    }, [...printed]);
+    if (sizes.length !== 2) throw new Error(`Expected 2 printed pages, got ${sizes.length}`);
+    const near = (value, want) => Math.abs(value - want) < 1;
+    if (!near(sizes[0][0], 419.53) || !near(sizes[0][1], 595.28)) throw new Error(`First printed page is ${sizes[0].join('x')}`);
+    if (!near(sizes[1][0], 283.46) || !near(sizes[1][1], 425.2)) throw new Error(`Second printed page is ${sizes[1].join('x')}`);
+    result.push('The browser prints each sheet at its own size, not on the printer default');
+
+    await page.evaluate(() => window.dispatchEvent(new Event('afterprint')));
+    if (await page.locator('#pdf-toolbox-print').count() !== 0) throw new Error('The print layout outlived the dialog');
+    result.push('The print layout is removed once the dialog closes');
 
     // The real panel, through the real button, up to the dialog.
     await page.evaluate(() => window.pdfToolbox.selectTool('print'));
@@ -121,21 +137,6 @@ const server = http.createServer((req, res) => {
     const fallbackNote = page.locator('#panelBody .hint').filter({ hasText: 'paper sizes from the printer' });
     if (await fallbackNote.count() !== 1) throw new Error('Turning exact size off does not explain the fallback');
     result.push('With exact size off, the panel explains that the printer supplies the paper sizes');
-
-    // The page that goes to the dialog must really print at those sizes: hand
-    // the same HTML to the browser's print pipeline and measure the output.
-    await page.setContent(built.html);
-    const printed = await page.pdf({ preferCSSPageSize: true, printBackground: true });
-    const sizes = await page.evaluate(async (data) => {
-      const { PDFDocument } = await import('../vendor/pdf-lib.esm.js');
-      const pdf = await PDFDocument.load(new Uint8Array(data));
-      return pdf.getPages().map((p) => { const s = p.getSize(); return [s.width, s.height]; });
-    }, [...printed]);
-    if (sizes.length !== 2) throw new Error(`Expected 2 printed pages, got ${sizes.length}`);
-    const near = (value, want) => Math.abs(value - want) < 1;
-    if (!near(sizes[0][0], 419.53) || !near(sizes[0][1], 595.28)) throw new Error(`First printed page is ${sizes[0].join('x')}`);
-    if (!near(sizes[1][0], 283.46) || !near(sizes[1][1], 425.2)) throw new Error(`Second printed page is ${sizes[1].join('x')}`);
-    result.push('The browser prints each sheet at its own size, not on the printer default');
 
     if (errors.length) throw new Error(`Page errors: ${errors.join(' | ')}`);
   } finally {
