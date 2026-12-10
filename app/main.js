@@ -4,7 +4,7 @@
  */
 import { DocumentSearch } from './ui/document-search.js';
 import { $, h, clear } from './util/dom.js';
-import { Workspace, normalizeQuarter } from './core/workspace.js';
+import { Workspace } from './core/workspace.js';
 import { PageGrid } from './ui/pagegrid.js';
 import { TOOLS, GROUPS, DEFAULT_TOOL } from './tools/index.js';
 import { PageViewer } from './ui/pageviewer.js';
@@ -30,7 +30,7 @@ const SHELL_KEY = 'shell';
 const PANEL_KEY = 'panel-width';
 import { IN_EXTENSION } from './core/paths.js';
 import { eraseInkGesture } from './core/ink-erase.js';
-import { makeAnnot, makeInk } from './core/annots.js';
+import { makeAnnot, makeInk, rotatePage } from './core/annots.js';
 import { PDFDocument } from '../vendor/pdf-lib.esm.js';
 
 class App {
@@ -1105,7 +1105,7 @@ class App {
     const page = this.currentPage();
     if (!page) return;
     this.ws.commit(`Rotate ${delta > 0 ? 'right' : 'left'}`, () => {
-      page.rotate = normalizeQuarter(page.rotate + delta);
+      rotatePage(page, delta);
     });
   }
 
@@ -1158,7 +1158,7 @@ class App {
     switch (name) {
       case 'rotate':
         this.ws.commit('Rotate', () => {
-          for (const page of payload.pages) page.rotate = normalizeQuarter(page.rotate + payload.delta);
+          for (const page of payload.pages) rotatePage(page, payload.delta);
         });
         break;
       case 'remove':

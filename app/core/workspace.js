@@ -541,6 +541,17 @@ function clonePage(page) {
     // `marks` has to be copied too, or undo snapshots share the array with the
     // live annotation and highlighting becomes un-undoable.
     annots: page.annots.map((a) => ({ ...a, marks: (a.marks ?? []).map((m) => ({ ...m })) })),
+    // OCR boxes are moved when a page is turned, so a snapshot must own its own
+    // copies — a shared array would silently move the undo state as well.
+    ...(page.ocr
+      ? {
+        ocr: {
+          ...page.ocr,
+          words: (page.ocr.words ?? []).map((word) => ({ ...word })),
+          regions: (page.ocr.regions ?? []).map((region) => ({ ...region })),
+        },
+      }
+      : {}),
     meta: { ...page.meta },
   };
 }

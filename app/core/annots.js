@@ -8,6 +8,7 @@
  */
 import { wrapText, widthOf, lineHeightOf, cssFamilyFor, sanitize } from './fonts.js';
 import { fillDateWithMarks } from './counter.js';
+import { normalizeQuarter } from './workspace.js';
 import { uid } from '../util/format.js';
 
 export const DEFAULT_ANNOT = {
@@ -104,6 +105,83 @@ export function inkPathData(points, scaleX = 1, scaleY = 1) {
   return points
     .map((p, i) => `${i === 0 ? 'M' : 'L'}${(p.x * scaleX).toFixed(2)} ${(p.y * scaleY).toFixed(2)}`)
     .join(' ');
+}
+
+/** Size of the whole page as it is shown, in points, before cropping. */
+function displayedSize(page) {
+  const quarter = normalizeQuarter(page.base.rotate + page.rotate);
+  return quarter % 180 === 90
+    ? { w: page.base.h, h: page.base.w }
+    : { w: page.base.w, h: page.base.h };
+}
+
+/**
+ * Where a point of the page ends up after another quarter turn, in the fractions
+ * annotations are stored in. Display space has y pointing down, so a clockwise
+ * turn carries the top-left corner to the top-right one.
+ */
+function turnedPoint(x, y, quarter) {
+  if (quarter === 90) return { x: 1 - y, y: x };
+  if (quarter === 180) return { x: 1 - x, y: 1 - y };
+  if (quarter === 270) return { x: y, y: 1 - x };
+  return { x, y };
+}
+
+/**
+ * Turns a page a quarter at a time, taking everything written on it along.
+ *
+ * Annotations live in fractions of the page *as shown*, so a turn has to move
+ * them with the paper: a note written before a turn otherwise lands somewhere
+ * else, because the same fraction means a different spot once the paper is read
+ * from another side. A box keeps its physical size and turns by the same angle,
+ * a stroke keeps its points on the same content, and the crop keeps the region
+ * it was drawn around.
+ */
+export function rotatePage(page, delta) {
+  const quarter = normalizeQuarter(delta);
+  if (!quarter) return;
+  const before = displayedSize(page);
+  page.rotate = normalizeQuarter(page.rotate + delta);
+  const after = displayedSize(page);
+  const scaleX = before.w / after.w;
+  const scaleY = before.h / after.h;
+
+  /** Keeps a box on the same spot of the paper. */
+  const turnBox = (item) => {
+    const centre = turnedPoint(item.x + item.w / 2, item.y + item.h / 2, quarter);
+    const w = item.w * scaleX;
+    const h = item.h * scaleY;
+    item.x = centre.x - w / 2;
+    item.y = centre.y - h / 2;
+    item.w = w;
+    item.h = h;
+  };
+
+  for (const annot of page.annots ?? []) {
+    if (annot.role === 'ink') {
+      const points = (annot.points ?? []).map((point) => turnedPoint(point.x, point.y, quarter));
+      annot.points = points;
+      Object.assign(annot, inkBounds(points));
+    } else {
+      turnBox(annot);
+      // The content turns with the paper, not upright on screen.
+      annot.rotate = (((annot.rotate ?? 0) + delta) % 360 + 360) % 360;
+    }
+  }
+
+  // Words found by OCR are boxes too, and their highlights must stay on the words.
+  for (const word of page.ocr?.words ?? []) turnBox(word);
+
+  if (page.crop) {
+    const a = turnedPoint(page.crop.left, page.crop.top, quarter);
+    const b = turnedPoint(page.crop.right, page.crop.bottom, quarter);
+    page.crop = {
+      left: Math.min(a.x, b.x),
+      top: Math.min(a.y, b.y),
+      right: Math.max(a.x, b.x),
+      bottom: Math.max(a.y, b.y),
+    };
+  }
 }
 
 export function makeAnnot(overrides = {}) {

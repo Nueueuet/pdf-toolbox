@@ -9,7 +9,7 @@ import { buildPdf } from '../core/export.js';
 import { saveMany } from '../core/download.js';
 import { renderPageCanvas } from '../core/render.js';
 import { findBlankPages, BLANK_MODES } from '../core/blankpages.js';
-import { normalizeQuarter } from '../core/workspace.js';
+import { rotatePage } from '../core/annots.js';
 import { normalizeCrop, composeCrop } from '../core/geometry.js';
 import { baseName } from '../util/format.js';
 import { fillCounter, hasCounter, COUNTER_KINDS, markKind, setMarkKind } from '../core/counter.js';
@@ -745,7 +745,7 @@ const rotate = {
       const pages = scope.resolve();
       if (!pages) return;
       ctx.commit(`Rotate ${delta > 0 ? 'right' : 'left'}`, () => {
-        for (const page of pages) page.rotate = normalizeQuarter(page.rotate + delta);
+        for (const page of pages) rotatePage(page, delta);
       });
     };
 
