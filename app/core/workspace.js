@@ -45,6 +45,12 @@ export class Workspace extends EventTarget {
      */
     this.cuts = new Set();
     this.name = 'document';
+    /**
+     * How text typed into a PDF's own form fields is written: colour, font
+     * family, and size in points (0 lets the field choose, as PDFs do).
+     * @type {{color: string, family: string, size: number}}
+     */
+    this.formStyle = { color: '#111827', family: 'Helvetica', size: 0 };
 
     this.history = [];
     this.future = [];
@@ -506,6 +512,7 @@ export class Workspace extends EventTarget {
     this.history = [];
     this.future = [];
     this.name = 'document';
+    this.formStyle = { color: '#111827', family: 'Helvetica', size: 0 };
     this.documentEpoch++;
     this.savedState = this.documentState();
     this.emit('pages');

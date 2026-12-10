@@ -16,7 +16,7 @@ import { makeMapper, totalQuarter } from '../core/geometry.js';
 import { pageSize } from '../core/workspace.js';
 import { appendOcrText, fitTextWidths, sortIntoReadingOrder, textLayerBox } from './ocrlayer.js';
 import { AnnotationLayer } from './annotlayer.js';
-import { fillFormFields } from './formfields.js';
+import { fillFormFields, applyWritingStyle } from './formfields.js';
 import { wireTextSelection } from './textselect.js';
 import { TextLayer } from '../../vendor/pdf.mjs';
 
@@ -1308,9 +1308,22 @@ export class PageViewer {
     const layer = frame.querySelector('.viewer__form');
     if (!layer) return;
     frame.dataset.forms = '1';
-    fillFormFields(this.ws, page, layer)
+    fillFormFields(this.ws, page, layer, {
+      style: this.ws.formStyle,
+      onFocus: () => this.handlers.onFormFieldFocus?.(page),
+    })
       .then(() => layer.classList.toggle('is-locked', this.editMode !== 'select'))
       .catch(() => { delete frame.dataset.forms; });
+  }
+
+  /** Applies the Form tool's colour, font and size to the fields already on screen. */
+  applyFormStyle() {
+    for (const frame of this.frames.values()) {
+      for (const control of frame.querySelectorAll('.viewer__form .formfield')) {
+        if (control.type === 'checkbox') continue;
+        applyWritingStyle(control, this.ws.formStyle, Number(control.dataset.points || 0));
+      }
+    }
   }
 
   async paint(frame, id) {

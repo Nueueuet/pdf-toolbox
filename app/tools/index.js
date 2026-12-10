@@ -7,6 +7,7 @@ import sheets from './sheets.js';
 import resize from './resize.js';
 import optimize from './optimize.js';
 import content from './content.js';
+import form from './form.js';
 import convert from './convert.js';
 import ocr from './ocr.js';
 import security from './security.js';
@@ -17,7 +18,7 @@ import security from './security.js';
  * rather than sending the user to a separate page per feature.
  */
 /** Viewer comes first: reading a document precedes changing it. */
-export const TOOLS = [...viewer, ...search, ...save, ...print, ...organize, ...sheets, ...resize, ...optimize, ...content, ...convert, ...ocr, ...security];
+export const TOOLS = [...viewer, ...search, ...save, ...print, ...organize, ...sheets, ...resize, ...optimize, ...content, ...form, ...convert, ...ocr, ...security];
 
 /** The tool a freshly opened document lands in. */
 export const DEFAULT_TOOL = 'viewer';

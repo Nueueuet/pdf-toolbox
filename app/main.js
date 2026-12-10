@@ -94,6 +94,9 @@ class App {
       onInk: (points, style) => this.addInk(points, style),
       onEraseInk: (id) => this.eraseInk(id),
       onEraseGesture: (points, style) => this.eraseGesture(points, style),
+      // A prepared field was clicked: filling has a tool, so bring it forward
+      // while the caret stays in the field.
+      onFormFieldFocus: () => { if (this.activeToolId !== 'form') this.selectTool('form'); },
       // One undo step per editing session, not one per keystroke.
       onCommitText: (annot, after) => {
         this.ws.commit('Edit text', () => {

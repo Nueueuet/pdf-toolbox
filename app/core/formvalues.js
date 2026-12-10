@@ -6,10 +6,41 @@
  * widgets and their field dictionaries along, but the catalogue entry that
  * lists the fields is not part of a page — so a copied page keeps the look of
  * its fields and loses the form. `rebuildForm` puts that entry back, and
- * `applyFormValues` writes what was typed into the fields themselves.
+ * `applyFormValues` writes what was typed into the fields themselves, in the
+ * colour, font and size chosen in the Form tool.
  */
-import { PDFName, PDFDict } from '../../vendor/pdf-lib.esm.js';
+import { PDFName, PDFDict, StandardFonts } from '../../vendor/pdf-lib.esm.js';
 
+/** The standard fonts a filled value can be written in. */
+const STANDARD_FONT = {
+  Helvetica: StandardFonts.Helvetica,
+  Times: StandardFonts.TimesRoman,
+  Courier: StandardFonts.Courier,
+};
+
+/**
+ * Gives the form a font resource for the name its defaults point at.
+ *
+ * The appearance we draw carries its own copy of the font, so the page looks
+ * right either way; this is for readers that rebuild a field's appearance from
+ * its `/DA` and need the name to resolve. pdf-lib writes the font's own name
+ * (`/Times-Roman` and so on) into the default appearance, so that is the name
+ * to register.
+ */
+function registerFont(form, font) {
+  const acro = form.acroForm.dict;
+  let resources = acro.lookupMaybe(PDFName.of('DR'), PDFDict);
+  if (!resources) {
+    resources = form.doc.context.obj({});
+    acro.set(PDFName.of('DR'), resources);
+  }
+  let fonts = resources.lookupMaybe(PDFName.of('Font'), PDFDict);
+  if (!fonts) {
+    fonts = form.doc.context.obj({});
+    resources.set(PDFName.of('Font'), fonts);
+  }
+  fonts.set(PDFName.of(font.name), font.ref);
+}
 /** All typed values for the pages being written, by field name. */
 export function collectFormValues(pages) {
   const values = new Map();
@@ -19,17 +50,11 @@ export function collectFormValues(pages) {
   return values;
 }
 
-/** Refreshes appearances, one field at a time if the whole form refuses. */
-function refreshAppearances(form) {
-  // The whole-form call knows how to find (or embed) the default font that the
-  // per-field call requires; the per-field call is only the fallback for a form
-  // where one odd field makes the whole pass throw.
-  try { form.updateFieldAppearances(); return; } catch { /* fall through */ }
-  let font = null;
-  try { font = form.getDefaultFont(); } catch { font = null; }
-  for (const field of form.getFields()) {
-    try { field.defaultUpdateAppearances?.(font ?? undefined); } catch { /* keep what the file came with */ }
-  }
+function colourFractions(hex) {
+  const match = /^#?([0-9a-f]{6})$/i.exec(String(hex ?? ''));
+  if (!match) return [0, 0, 0];
+  const value = parseInt(match[1], 16);
+  return [((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
 }
 
 /**
@@ -37,25 +62,60 @@ function refreshAppearances(form) {
  *
  * Unknown names and fields that cannot take the value are left alone: a form
  * from another producer is not worth failing a save over.
+ *
+ * @param {object} doc pdf-lib document
+ * @param {Map<string, string|boolean>} values
+ * @param {{color?: string, family?: string, size?: number}|null} style
  */
-export function applyFormValues(doc, values) {
+export function applyFormValues(doc, values, style = null) {
   if (!values?.size) return;
   let form;
   try { form = doc.getForm(); } catch { return; }
-  let changed = false;
+
+  let font = null;
+  if (style?.family) {
+    try { font = doc.embedStandardFont(STANDARD_FONT[style.family] ?? STANDARD_FONT.Helvetica); } catch { font = null; }
+  }
+  const [red, green, blue] = colourFractions(style?.color);
+  const size = Number(style?.size) > 0 ? Number(style.size) : 0;
+
+  const touched = [];
   for (const [name, value] of values) {
     let field;
     try { field = form.getField(name); } catch { continue; }
     if (!field) continue;
     try {
-      if (typeof field.setText === 'function') field.setText(String(value ?? ''));
-      else if (typeof field.check === 'function') { if (value) field.check(); else field.uncheck(); }
-      else if (typeof field.select === 'function') field.select(value);
-      else continue;
-      changed = true;
+      if (typeof field.setText === 'function') {
+        field.setText(String(value ?? ''));
+        if (style && font) {
+          // Size 0 lets the field choose, the way a PDF's own default does.
+          // pdf-lib later rewrites this line with the font's resolved name.
+          field.acroField.setDefaultAppearance(`/${font.name} ${size} Tf ${red} ${green} ${blue} rg`);
+        }
+        touched.push(field);
+      } else if (typeof field.check === 'function') {
+        if (value) field.check();
+        else field.uncheck();
+        touched.push(field);
+      } else if (typeof field.select === 'function') {
+        field.select(value);
+        touched.push(field);
+      }
     } catch { /* a field that cannot take this value stays as it was */ }
   }
-  if (changed) refreshAppearances(form);
+  if (touched.length === 0) return;
+
+  if (font) {
+    try { registerFont(form, font); } catch { /* the drawn appearance still carries it */ }
+  }
+  let appearanceFont = font;
+  if (!appearanceFont) {
+    try { appearanceFont = form.getDefaultFont(); } catch { appearanceFont = null; }
+  }
+  // Only the fields that changed: an untouched field keeps the look it came with.
+  for (const field of touched) {
+    try { field.updateAppearances?.(appearanceFont ?? undefined); } catch { /* leave it as it was */ }
+  }
 }
 
 /**

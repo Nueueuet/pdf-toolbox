@@ -87,7 +87,7 @@ export async function buildPdf(ws, pages, opts = {}) {
         if (page.srcId !== source.id) continue;
         for (const [name, value] of Object.entries(page.formValues ?? {})) values.set(name, value);
       }
-      applyFormValues(doc, values);
+      applyFormValues(doc, values, ws.formStyle);
       sourceDocs.set(source.id, doc);
       if (sourceAnnotations === 'flatten') {
         annotationFallbacks.set(source.id, flattenPdfAnnotations(sourceDocs.get(source.id)));
@@ -151,7 +151,7 @@ export async function buildPdf(ws, pages, opts = {}) {
    */
   if (sourceAnnotations !== 'remove') {
     const form = rebuildForm(out);
-    if (form) applyFormValues(out, collectFormValues(pages));
+    if (form) applyFormValues(out, collectFormValues(pages), ws.formStyle);
   }
 
   if (title) out.setTitle(title);

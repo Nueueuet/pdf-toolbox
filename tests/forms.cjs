@@ -89,6 +89,22 @@ const server = http.createServer((req, res) => {
     const empty = fields.nth(1);
     await empty.click();
     if (!await page.evaluate(() => document.activeElement?.classList.contains('formfield'))) throw new Error('Clicking a field does not put the caret in it');
+    if (await page.evaluate(() => window.pdfToolbox.activeToolId) !== 'form') throw new Error('Clicking a field does not open the Form tool');
+    result.push('Clicking a field puts the caret in it and opens the Form tool');
+
+    // The Form tool's colour, font and size are what the typed value is written in.
+    await page.locator('#panelBody input[type=color]').first().evaluate((el) => {
+      el.value = '#c00000';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.locator('#panelBody select').nth(0).selectOption('Times');
+    await page.locator('#panelBody select').nth(1).selectOption('18');
+    const style = await page.evaluate(() => window.pdfToolbox.ws.formStyle);
+    if (style.color !== '#c00000' || style.family !== 'Times' || style.size !== 18) throw new Error(`Form style: ${JSON.stringify(style)}`);
+    const shown = await empty.evaluate((el) => ({ color: el.style.color, size: el.style.fontSize, family: el.style.fontFamily }));
+    if (!shown.color.includes('192') || shown.size !== '18px' || !shown.family.includes('Times')) throw new Error(`Field look: ${JSON.stringify(shown)}`);
+    result.push('The Form tool sets colour, font and size on the field being typed in');
+
     await empty.fill('Erika Muster');
     await page.keyboard.press('Tab');
     const typed = await page.evaluate(() => window.pdfToolbox.ws.pages[0].formValues);
@@ -112,6 +128,7 @@ const server = http.createServer((req, res) => {
         name: form.getTextField('name').getText(),
         empty: form.getTextField('empty').getText(),
         agree: form.getCheckBox('agree').isChecked(),
+        da: form.getTextField('empty').acroField.getDefaultAppearance(),
         bytes: bytes.length,
       };
     });
@@ -119,7 +136,8 @@ const server = http.createServer((req, res) => {
     if (saved.name !== 'Max' || saved.empty !== 'Erika Muster' || saved.agree !== true) {
       throw new Error(`Saved values: ${JSON.stringify(saved)}`);
     }
-    result.push('Saving keeps a real form with the typed values');
+    if (!/Times-Roman 18 Tf/.test(saved.da) || !/0\.7529/.test(saved.da)) throw new Error(`Saved appearance is ${JSON.stringify(saved.da)}`);
+    result.push('Saving keeps a real form with the typed values and their colour, font and size');
 
     // Turning the page: the input has to follow the field, value and all.
     await page.evaluate(() => {

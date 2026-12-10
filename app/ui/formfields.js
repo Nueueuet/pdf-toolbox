@@ -9,6 +9,7 @@
  */
 import { viewportFor } from '../core/render.js';
 import { makeMapper } from '../core/geometry.js';
+import { cssFamilyFor } from '../core/fonts.js';
 
 const TEXT = 'Tx';
 const BUTTON = 'Btn';
@@ -19,9 +20,10 @@ const BUTTON = 'Btn';
  * @param {object} ws
  * @param {object} page
  * @param {HTMLElement} layer the `.viewer__form` div of that page
+ * @param {{style?: object, onFocus?: () => void}} opts style is `ws.formStyle`
  * @returns {Promise<number>} how many fields were placed
  */
-export async function fillFormFields(ws, page, layer) {
+export async function fillFormFields(ws, page, layer, { style = null, onFocus = null } = {}) {
   const source = ws.source(page);
   if (source?.kind !== 'pdf' || !layer) return 0;
 
@@ -64,20 +66,35 @@ export async function fillFormFields(ws, page, layer) {
     if (widget.fieldType === TEXT) {
       // The layer is laid out in page points, so this is a point size too.
       const points = height * win.h;
-      control.style.fontSize = `${Math.max(6, Math.min(18, points * 0.55))}px`;
+      applyWritingStyle(control, style, points);
       if (widget.textAlignment === 1) control.style.textAlign = 'center';
       else if (widget.textAlignment === 2) control.style.textAlign = 'right';
       if (widget.maxLen > 0) control.maxLength = widget.maxLen;
     }
     wire(control, page, widget.fieldName);
+    if (onFocus) control.addEventListener('focus', () => onFocus());
     layer.appendChild(holder);
     placed += 1;
   }
   return placed;
 }
 
-function textField(widget, value) {
-  const field = document.createElement(widget.multiLine ? 'textarea' : 'input');
+/**
+ * Puts the chosen colour, font and size on one text input.
+ *
+ * `points` is the field's height in page points, used when the size is left to
+ * the field: the text then fills it the way a PDF's own auto-size does.
+ */
+export function applyWritingStyle(control, style, points) {
+  control.style.color = style?.color ?? '#111827';
+  control.style.fontFamily = cssFamilyFor(style?.family ?? 'Helvetica');
+  control.dataset.points = String(points || 0);
+  const chosen = Number(style?.size);
+  const size = chosen > 0 ? chosen : Math.max(6, Math.min(18, (points || 0) * 0.55));
+  control.style.fontSize = `${size}px`;
+}
+
+function textField(widget, value) {  const field = document.createElement(widget.multiLine ? 'textarea' : 'input');
   field.className = 'formfield';
   if (!widget.multiLine) field.type = 'text';
   field.value = String(value ?? '');
