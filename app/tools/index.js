@@ -18,7 +18,7 @@ import security from './security.js';
  * rather than sending the user to a separate page per feature.
  */
 /** Viewer comes first: reading a document precedes changing it. */
-export const TOOLS = [...viewer, ...search, ...save, ...print, ...organize, ...sheets, ...resize, ...optimize, ...content, ...form, ...convert, ...ocr, ...security];
+export const TOOLS = [...viewer, ...search, ...save, ...print, ...organize, ...sheets, ...resize, ...optimize, ...form, ...content, ...convert, ...ocr, ...security];
 
 /** The tool a freshly opened document lands in. */
 export const DEFAULT_TOOL = 'viewer';
