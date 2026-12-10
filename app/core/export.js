@@ -17,6 +17,7 @@ import { layoutAnnot, anchorOf } from './annots.js';
 import { standardFontFor, primeFontMetrics, sanitize } from './fonts.js';
 import { hexToUnit } from '../util/format.js';
 import { flattenPdfAnnotations } from './pdfannotations.js';
+import { applyFormValues, rebuildForm, collectFormValues } from './formvalues.js';
 
 /** A page can only stay vector if every edit on it is expressible in PDF objects. */
 export function needsRaster(ws, page, opts) {
@@ -72,13 +73,22 @@ export async function buildPdf(ws, pages, opts = {}) {
 
   const loadSourceDoc = async (source) => {
     if (!sourceDocs.has(source.id)) {
-      sourceDocs.set(
-        source.id,
-        await PDFDocument.load(source.bytes, {
-          ignoreEncryption: true,
-          password: source.password ?? undefined,
-        }),
-      );
+      const doc = await PDFDocument.load(source.bytes, {
+        ignoreEncryption: true,
+        password: source.password ?? undefined,
+      });
+      /*
+       * Values typed into the form have to reach the file before the pages are
+       * copied or flattened: a copied widget carries the appearance it had, and
+       * a flattened one is nothing but that appearance afterwards.
+       */
+      const values = new Map();
+      for (const page of pages) {
+        if (page.srcId !== source.id) continue;
+        for (const [name, value] of Object.entries(page.formValues ?? {})) values.set(name, value);
+      }
+      applyFormValues(doc, values);
+      sourceDocs.set(source.id, doc);
       if (sourceAnnotations === 'flatten') {
         annotationFallbacks.set(source.id, flattenPdfAnnotations(sourceDocs.get(source.id)));
       } else if (sourceAnnotations === 'remove') {
@@ -133,6 +143,17 @@ export async function buildPdf(ws, pages, opts = {}) {
 
   onProgress?.(0.95, 'Writing file');
 
+  /*
+   * A prepared form survives as a form: copying pages brings the widgets and
+   * their field dictionaries along, but the catalogue entry that lists them is
+   * not part of a page. Rebuilding it keeps the fields fillable in the saved
+   * file instead of leaving them as dead pictures of fields.
+   */
+  if (sourceAnnotations !== 'remove') {
+    const form = rebuildForm(out);
+    if (form) applyFormValues(out, collectFormValues(pages));
+  }
+
   if (title) out.setTitle(title);
   out.setProducer('PDF Toolbox');
   out.setModificationDate(new Date());
@@ -153,7 +174,7 @@ export async function buildPdf(ws, pages, opts = {}) {
 
   if (password) applyEncryption(out, password);
 
-  const bytes = await out.save({ useObjectStreams: true });
+  const bytes = await out.save({ useObjectStreams: true, updateFieldAppearances: false });
   onProgress?.(1, 'Done');
   return bytes;
 }

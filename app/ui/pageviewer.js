@@ -16,6 +16,7 @@ import { makeMapper, totalQuarter } from '../core/geometry.js';
 import { pageSize } from '../core/workspace.js';
 import { appendOcrText, fitTextWidths, sortIntoReadingOrder, textLayerBox } from './ocrlayer.js';
 import { AnnotationLayer } from './annotlayer.js';
+import { fillFormFields } from './formfields.js';
 import { wireTextSelection } from './textselect.js';
 import { TextLayer } from '../../vendor/pdf.mjs';
 
@@ -610,6 +611,7 @@ export class PageViewer {
      */
     const overlay = h('div.editor__overlay.viewer__overlay');
     const inkBackdrop = h('div', { style: { position: 'absolute', inset: '0', pointerEvents: 'none', mixBlendMode: 'multiply' } });
+    const formLayer = h('div.viewer__form');
     const frame = h('div.viewer__page', { dataset: { id: page.id, w: String(w), h: String(ph) } },
       h('div.viewer__canvas'),
       h('div.textlayer'),
@@ -618,6 +620,8 @@ export class PageViewer {
       h('div.inspectlayer'),
       inkBackdrop,
       overlay,
+      // The page's own form fields: real inputs over the painted widgets.
+      formLayer,
       h('div.searchlayer', { 'aria-hidden': 'true' }),
       h('span.viewer__number', String(this.ws.indexOf(page.id) + 1)),
     );
@@ -712,11 +716,17 @@ export class PageViewer {
   }
 
   applyEditMode() {
+    const canFill = this.editMode === 'select';
     for (const [id, layer] of this.layers) {
       // Writing and drawing work directly on any visible page. Only crop
       // is restricted to the currently selected page.
       const own = ['ink', 'write'].includes(this.editMode) || (this.editMode !== 'select' && id === this.currentPageId);
       layer.setMode(own ? this.editMode : 'select');
+    }
+    // A field takes clicks only while nothing else is being done on the page;
+    // with the pen or the writer in hand a click there would be a stroke.
+    for (const frame of this.frames.values()) {
+      frame.querySelector('.viewer__form')?.classList.toggle('is-locked', !canFill);
     }
   }
 
@@ -941,7 +951,7 @@ export class PageViewer {
 
       // Text, inspection and editing are all laid out in page points and scaled
       // as one, so a text box and the word under it never drift apart.
-      for (const selector of ['.inspectlayer', '.viewer__overlay']) {
+      for (const selector of ['.inspectlayer', '.viewer__overlay', '.viewer__form']) {
         const el = frame.querySelector(selector);
         el.style.width = `${w}px`;
         el.style.height = `${ph}px`;
@@ -1292,7 +1302,22 @@ export class PageViewer {
     }, { root: this.scroller, rootMargin: `${PAINT_MARGIN}px 0px` });
   }
 
+  /** Builds the page's own form fields once, when the page is first shown. */
+  fillForms(frame, page) {
+    if (frame.dataset.forms === '1') return;
+    const layer = frame.querySelector('.viewer__form');
+    if (!layer) return;
+    frame.dataset.forms = '1';
+    fillFormFields(this.ws, page, layer)
+      .then(() => layer.classList.toggle('is-locked', this.editMode !== 'select'))
+      .catch(() => { delete frame.dataset.forms; });
+  }
+
   async paint(frame, id) {
+    const page = this.ws.pageById(id);
+    if (!page) return;
+    this.fillForms(frame, page);
+
     // Asked for again mid-draw, it is drawn again afterwards rather than
     // dropped. Entering crop asks for a redraw of a page that is very often
     // still being drawn, and losing that request left the trimmed picture
@@ -1302,9 +1327,6 @@ export class PageViewer {
       return;
     }
     if (frame.dataset.drawnScale && frame.dataset.needsRedraw !== '1') return;
-
-    const page = this.ws.pageById(id);
-    if (!page) return;
 
     frame.dataset.painting = '1';
     delete frame.dataset.needsRedraw;

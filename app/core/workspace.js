@@ -58,6 +58,7 @@ export class Workspace extends EventTarget {
     return JSON.stringify({ name: this.name, cuts: this.cutList(), pages: this.pages.map(p => ({
       srcId: p.srcId, srcIndex: p.srcIndex, base: p.base, rotate: p.rotate,
       angle: p.angle, crop: p.crop, annots: p.annots, bg: p.bg,
+      formValues: p.formValues ?? {},
       rasterId: p.rasterId, flipX: !!p.flipX, flipY: !!p.flipY,
       stripAnnots: !!p.meta?.stripAnnots, words: p.ocr?.words ?? [],
     })) });
@@ -524,6 +525,7 @@ export function makePage(srcId, srcIndex, base) {
     angle: 0, // extra free rotation in degrees; forces the embed-and-draw path
     crop: null, // { left, bottom, right, top } as fractions of the base box
     annots: [], // text boxes, stamps and watermarks, see annots.js
+    formValues: {}, // field name -> value typed into a prepared PDF form
     bg: null, // { mode: 'color'|'remove', color }
     rasterId: null, // when set, the page is exported from this bitmap instead
     meta: {}, // free-form per-tool bookkeeping (e.g. compression level used)
@@ -541,6 +543,7 @@ function clonePage(page) {
     // `marks` has to be copied too, or undo snapshots share the array with the
     // live annotation and highlighting becomes un-undoable.
     annots: page.annots.map((a) => ({ ...a, marks: (a.marks ?? []).map((m) => ({ ...m })) })),
+    formValues: { ...(page.formValues ?? {}) },
     // OCR boxes are moved when a page is turned, so a snapshot must own its own
     // copies — a shared array would silently move the undo state as well.
     ...(page.ocr
