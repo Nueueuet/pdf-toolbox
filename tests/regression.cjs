@@ -273,6 +273,9 @@ const server = http.createServer((req, res) => {
       v.setZoom(6); v.zoomBy(1); check(v.zoom === 6.5, 'High zoom levels keep 50-point increments');
       check(v.zoomStops().slice(0, 5).join() === '0.1,0.25,0.5,0.75,1'
         && v.zoomStops().slice(5).every((z, i) => z === 1.5 + i / 2), 'Zoom uses 10,25,50,75,100 then regular 50-point steps');
+      check(v.zoomStops().at(-1) === 20, 'The zoom stops reach 2000 percent');
+      v.setZoom(19.5); v.zoomBy(1); check(v.zoom === 20, 'Zooming in stops at 2000 percent');
+      v.zoomBy(1); check(v.zoom === 20, 'Zooming past 2000 percent does nothing');
       v.setZoom(4);
       const s = v.scroller;
       const wheel = (data) => s.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ...data }));
@@ -636,7 +639,7 @@ const server = http.createServer((req, res) => {
     await toolbarZoom.fill('220'); await toolbarZoom.press('Escape');
     if (await toolbarZoom.inputValue() !== '62.25%' || !await page.evaluate(() => window.pdfToolbox.surface === 'viewer')) throw new Error('Escape did not cancel zoom editing');
     result.push('Escape cancels zoom editing without leaving the viewer');
-    for (const invalid of ['', 'abc', '9', '801', 'NaN']) {
+    for (const invalid of ['', 'abc', '9', '2001', 'NaN']) {
       await toolbarZoom.fill(invalid); await toolbarZoom.press('Enter');
       if (!await page.evaluate(() => window.pdfToolbox.viewer.zoom === .6225)) throw new Error('Invalid zoom changed document view');
       await toolbarZoom.press('Escape');
@@ -652,6 +655,12 @@ const server = http.createServer((req, res) => {
       if (await toolbarZoom.inputValue() !== `${value}%`) throw new Error('Wrong decreasing viewer zoom stop');
     }
     result.push('Real viewer buttons follow all small zoom steps in both directions');
+    await toolbarZoom.fill('2000'); await toolbarZoom.press('Enter');
+    if (await toolbarZoom.inputValue() !== '2000%' || !await page.evaluate(() => window.pdfToolbox.viewer.zoom === 20)) throw new Error('2000 percent zoom was not accepted');
+    result.push('The viewer zooms to 2000 percent');
+    await toolbarZoom.fill('2001'); await toolbarZoom.press('Enter');
+    if (!await page.evaluate(() => window.pdfToolbox.viewer.zoom === 20)) throw new Error('2001 percent was accepted');
+    result.push('Zoom above 2000 percent is refused');
     await toolbarZoom.fill('37'); await toolbarZoom.press('Enter');
     await page.locator('#viewerZoomIn').click();
     if (await toolbarZoom.inputValue() !== '50%') throw new Error('Custom zoom did not move to the next preset');

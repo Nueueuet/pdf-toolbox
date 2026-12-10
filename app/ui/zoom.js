@@ -1,6 +1,7 @@
-export const ZOOM_STEPS = [0.1, 0.25, 0.5, 0.75, ...Array.from({ length: 15 }, (_, i) => 1 + i / 2)];
+/** The stops a page can be shown at: 10, 25, 50, 75, 100, then every 50 up to 2000 %. */
+export const ZOOM_STEPS = [0.1, 0.25, 0.5, 0.75, ...Array.from({ length: 39 }, (_, i) => 1 + i / 2)];
 
-export function nextZoom(current, direction, max = 8) {
+export function nextZoom(current, direction, max = 20) {
   const steps = ZOOM_STEPS.filter(z => z <= max);
   return direction > 0
     ? steps.find(z => z > current + 0.000001) ?? max
@@ -10,7 +11,7 @@ export function nextZoom(current, direction, max = 8) {
 export const zoomLabel = zoom => `${Number((zoom * 100).toFixed(2))}%`;
 
 /** Commit on Enter or focus loss; leave a partially typed value alone. */
-export function wireZoomInput(input, { getZoom, setZoom, max = 8 }) {
+export function wireZoomInput(input, { getZoom, setZoom, max = 20 }) {
   input.type = 'text';
   input.inputMode = 'decimal';
   input.spellcheck = false;
