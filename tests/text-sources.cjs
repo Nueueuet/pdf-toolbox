@@ -49,23 +49,43 @@ const server = http.createServer((req, res) => {
     });
 
     const pdfSpans = '.viewer__page .textlayer:not(.ocrtextlayer) span';
-    const ocrSpans = '.viewer__page .ocrtextlayer span';
     await page.waitForSelector(pdfSpans);
     const before = await page.evaluate(() => ({
       pdf: document.querySelectorAll('.viewer__page .textlayer:not(.ocrtextlayer) span').length,
+      pdfShown: document.querySelector('.viewer__page .textlayer:not(.ocrtextlayer)').classList.contains('is-shown'),
       ocr: document.querySelectorAll('.viewer__page .ocrtextlayer span').length,
       ocrHidden: document.querySelector('.viewer__page .ocrtextlayer')?.hidden,
     }));
     if (before.pdf === 0) throw new Error('The PDF’s own text was not laid over the page');
+    if (before.pdfShown) throw new Error('The PDF text is marked out before anyone asked');
     if (before.ocr !== 0 || before.ocrHidden !== true) throw new Error(`OCR text before recognition: ${JSON.stringify(before)}`);
-    result.push('The PDF’s own text is there from the start; the OCR layer is empty and hidden');
+    result.push('The PDF’s own text is there from the start, unmarked; the OCR layer is empty and hidden');
+
+    // Selecting the original text works before anything is switched on.
+    const original = page.locator(pdfSpans).first();
+    const obox = await original.boundingBox();
+    await page.mouse.move(obox.x + 2, obox.y + obox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(obox.x + obox.width - 2, obox.y + obox.height / 2, { steps: 6 });
+    await page.mouse.up();
+    const originalText = await page.evaluate(() => window.getSelection().toString());
+    if (!originalText.includes('Original')) throw new Error(`Selecting the original text gave ${JSON.stringify(originalText)}`);
+    result.push('The PDF’s own text can be selected and copied from the start');
 
     await page.evaluate(() => window.pdfToolbox.selectTool('viewer'));
     const pdfBox = page.locator('#panelBody label.check').filter({ hasText: 'PDF’s own text' }).locator('input');
     const ocrBox = page.locator('#panelBody label.check').filter({ hasText: 'Recognised (OCR) text' }).locator('input');
-    if (!await pdfBox.isChecked()) throw new Error('The PDF text switch is not on by default');
+    if (await pdfBox.isChecked()) throw new Error('The PDF text switch is on by default');
     if (await ocrBox.isChecked() || !await ocrBox.isDisabled()) throw new Error('The OCR switch is not off and disabled before recognition');
-    result.push('The Viewer offers both switches, with OCR disabled until there is anything to show');
+
+    // Switching the PDF's own text on has to mark it, or it looks broken.
+    await pdfBox.check();
+    await page.waitForTimeout(150);
+    if (!await page.evaluate(() => document.querySelector('.viewer__page .textlayer:not(.ocrtextlayer)').classList.contains('is-shown'))) {
+      throw new Error('Switching the PDF text on does not mark it over the page');
+    }
+    await pdfBox.uncheck();
+    result.push('The Viewer offers both switches; the PDF one marks the text, the OCR one waits for a run');
 
     // The OCR tool's own Result section must offer the same choices.
     await page.evaluate(() => window.pdfToolbox.selectTool('ocr'));
@@ -75,7 +95,7 @@ const server = http.createServer((req, res) => {
     const panelOcr = ocrPanel.locator('label.check').filter({ hasText: 'Show recognised text' });
     const panelBoxes = ocrPanel.locator('label.check').filter({ hasText: 'Show what OCR added' });
     if (!await panelPdf.count()) throw new Error('The OCR panel has no switch for the PDF’s own text');
-    if (!await panelPdf.locator('input').isChecked()) throw new Error('The PDF text switch is off in the OCR panel');
+    if (await panelPdf.locator('input').isChecked()) throw new Error('The PDF text switch is on by default in the OCR panel');
     if (!await panelOcr.locator('input').isDisabled()) throw new Error('The OCR text switch is usable before recognition');
     if (!await panelBoxes.locator('input').isDisabled()) throw new Error('The OCR boxes switch is usable before recognition');
     result.push('The OCR panel offers both texts, and its box overlay waits for a run');
@@ -97,17 +117,24 @@ const server = http.createServer((req, res) => {
     if (await page.evaluate(() => document.querySelector('.viewer__page .ocrtextlayer').hidden)) {
       throw new Error('Recognised text is still hidden after recognition');
     }
+    if (!await page.evaluate(() => document.querySelector('.viewer__page .ocrtextlayer').classList.contains('is-shown'))) {
+      throw new Error('Recognised text is not marked after recognition');
+    }
     result.push('Recognised words appear once OCR has run, one word at a time');
 
     await page.evaluate(() => window.pdfToolbox.selectTool('viewer'));
-    await page.locator('#panelBody label.check').filter({ hasText: 'PDF’s own text' }).locator('input').uncheck();
-    await page.waitForTimeout(150);
-    const state = await page.evaluate(() => ({
-      pdfHidden: document.querySelector('.viewer__page .textlayer:not(.ocrtextlayer)').hidden,
-      ocrHidden: document.querySelector('.viewer__page .ocrtextlayer').hidden,
-    }));
-    if (!state.pdfHidden || state.ocrHidden) throw new Error(`Switches do not separate the two: ${JSON.stringify(state)}`);
-    result.push('Either kind of text can be shown without the other');
+    await page.waitForTimeout(200);
+    const state = await page.evaluate(() => {
+      const pdf = document.querySelector('.viewer__page .textlayer:not(.ocrtextlayer)');
+      const ocr = document.querySelector('.viewer__page .ocrtextlayer');
+      return {
+        pdfHidden: pdf.hidden, pdfShown: pdf.classList.contains('is-shown'),
+        ocrHidden: ocr.hidden, ocrShown: ocr.classList.contains('is-shown'),
+      };
+    });
+    if (state.pdfHidden || state.ocrHidden) throw new Error(`A text layer is hidden when it should not be: ${JSON.stringify(state)}`);
+    if (state.pdfShown || !state.ocrShown) throw new Error(`The switches do not mark one without the other: ${JSON.stringify(state)}`);
+    result.push('Either kind of text can be marked without the other');
 
     // A drag over the first recognised word must not take the whole line.
     const first = page.locator('.viewer__page .ocrtextlayer span').first();

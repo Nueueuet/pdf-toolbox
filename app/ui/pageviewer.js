@@ -261,11 +261,12 @@ export class PageViewer {
     this.drawing = new Set(); // page ids being drawn right now
     this.editMode = 'select';
     /**
-     * Which kinds of text are shown over the page: the PDF's own and what OCR
-     * read. Separate, because mixing them makes a copied word come out twice —
-     * and the recognised text must not appear before there is any.
+     * Which kinds of text are marked out over the page: the PDF's own (blue)
+     * and what OCR read (green). Both can always be selected; the switches only
+     * make them visible, because a transparent layer that changes nothing on
+     * screen looks like a switch that does nothing.
      */
-    this.textSources = { pdf: true, ocr: false };
+    this.textSources = { pdf: false, ocr: false };
 
     this.scroller = h('div.viewer__scroll', { tabindex: '0', 'aria-label': 'PDF document' });
     this.pages = h('div.viewer__pages');
@@ -1471,7 +1472,8 @@ export class PageViewer {
     }).render();
     fitTextWidths(layer);
     sortIntoReadingOrder(layer);
-    layer.hidden = this.textSources?.pdf === false;
+    layer.hidden = false;
+    layer.classList.toggle('is-shown', this.textSources?.pdf === true);
   }
 
   /**
@@ -1497,18 +1499,28 @@ export class PageViewer {
     appendOcrText(layer, page, mapper.displayWidth, mapper.displayHeight, 0);
     sortIntoReadingOrder(layer);
     layer.hidden = this.textSources?.ocr !== true;
+    layer.classList.toggle('is-shown', this.textSources?.ocr === true);
   }
 
   /** Shows the chosen kinds of text over every page (or just one frame). */
   showTextSources(frame = null) {
-    const showPdf = this.textSources?.pdf !== false;
+    const showPdf = this.textSources?.pdf === true;
     const showOcr = this.textSources?.ocr === true;
     const frames = frame ? [frame] : this.frames.values();
     for (const target of frames) {
       const pdfLayer = target.querySelector('.textlayer:not(.ocrtextlayer)');
       const ocrLayer = target.querySelector('.ocrtextlayer');
-      if (pdfLayer) pdfLayer.hidden = !showPdf;
-      if (ocrLayer) ocrLayer.hidden = !showOcr;
+      // The PDF's own text can always be selected; switching it on marks it.
+      if (pdfLayer) {
+        pdfLayer.hidden = false;
+        pdfLayer.classList.toggle('is-shown', showPdf);
+      }
+      // Recognised words are only there once OCR has run, so they are hidden
+      // until they are asked for.
+      if (ocrLayer) {
+        ocrLayer.hidden = !showOcr;
+        ocrLayer.classList.toggle('is-shown', showOcr);
+      }
     }
   }
 

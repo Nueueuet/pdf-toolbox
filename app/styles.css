@@ -1173,6 +1173,21 @@ button { font: inherit; }
 }
 
 /*
+ * A text layer switched on is marked, not recoloured: pale bands behind the
+ * words show where each kind of text sits, over the ink rather than instead of
+ * it. The PDF's own text is marked blue, the recognised words green.
+ */
+.textlayer.is-shown span {
+  background: rgba(59, 130, 246, .22);
+  outline: 1px solid rgba(59, 130, 246, .3);
+  border-radius: 2px;
+}
+.ocrtextlayer.is-shown span {
+  background: rgba(22, 163, 74, .18);
+  outline: 1px solid rgba(22, 163, 74, .32);
+}
+
+/*
  * The browser's highlight is hidden; textselect.js draws the selection as
  * .selmark bars instead, cut to the selected letters and never overlapping.
  */

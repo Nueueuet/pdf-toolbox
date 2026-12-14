@@ -67,7 +67,7 @@ const ocr = {
     const view = ctx.app.viewer;
     const showPdfText = checkbox({
       label: 'Show the PDF’s own text',
-      checked: view.textSources?.pdf !== false,
+      checked: view.textSources?.pdf === true,
       onchange: (on) => {
         view.setTextSources({ pdf: on });
         ctx.app.persistViewerSettings();
@@ -91,7 +91,7 @@ const ocr = {
         if (ctx.app.ocrInspect) ctx.app.setOcrInspect(false);
         resultNote.textContent = 'Nothing recognised yet — both switches become usable after a run.';
       } else {
-        resultNote.textContent = 'Drag across the page to select text; the PDF’s own text and the recognised text can both be copied.';
+        resultNote.textContent = 'Switching one on marks it over the page. Either text can be selected and copied, marked or not.';
       }
     };
     syncResult();

@@ -157,7 +157,7 @@ class App {
       this.viewer.layout = settings.layout;
       this.viewer.zoom = settings.zoom;
       this.viewer.scrollChangesPage = settings.scrollChangesPage;
-      this.viewer.textSources = { pdf: settings.textPdf !== false, ocr: settings.textOcr === true };
+      this.viewer.textSources = { pdf: settings.textPdf === true, ocr: settings.textOcr === true };
       if (this.mode === 'viewer') this.viewer.render();
       // The panel was built from the default while this was still being read, so
       // it would otherwise sit there showing an arrangement the viewer is not in.

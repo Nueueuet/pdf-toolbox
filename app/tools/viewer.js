@@ -25,9 +25,10 @@ export async function loadViewerSettings() {
     layout: layouts.includes(saved.layout) ? saved.layout : DEFAULT_LAYOUT,
     zoom: typeof saved.zoom === 'number' ? saved.zoom : null,
     scrollChangesPage: saved.scrollChangesPage === true,
-    // The PDF's own text is on from the start; recognised text only appears once
-    // the user has asked for it (and then only where OCR has run).
-    textPdf: saved.textPdf !== false,
+    // Neither kind of text is marked out at first. The PDF's own text can be
+    // selected from the start either way; switching it on lays pale bands behind
+    // its words so it is plain where the text sits.
+    textPdf: saved.textPdf === true,
     textOcr: saved.textOcr === true,
   };
 }
@@ -81,14 +82,14 @@ const viewer = {
     // Which text can be selected over the page. The PDF's own text is there from
     // the moment a file is opened; the OCR layer only exists once OCR has run,
     // so its switch stays off and disabled until then.
-    const sources = view.textSources ?? { pdf: true, ocr: false };
+    const sources = view.textSources ?? { pdf: false, ocr: false };
     const showPdfText = checkbox({
-      label: 'PDF’s own text',
-      checked: sources.pdf !== false,
+      label: 'Show the PDF’s own text',
+      checked: sources.pdf === true,
       onchange: (on) => { view.setTextSources({ pdf: on }); ctx.app.persistViewerSettings(); },
     });
     const showOcrText = checkbox({
-      label: 'Recognised (OCR) text',
+      label: 'Show recognised (OCR) text',
       checked: sources.ocr === true,
       onchange: (on) => { view.setTextSources({ ocr: on }); ctx.app.persistViewerSettings(); },
     });
@@ -99,10 +100,8 @@ const viewer = {
       if (!hasOcr) {
         showOcrText.checked = false;
         textNote.textContent = 'No recognised text yet — run OCR first and its text appears here.';
-      } else if (sources.ocr !== true && view.textSources?.ocr !== true) {
-        textNote.textContent = 'Recognised text is ready. Switch it on to select and copy it on the page.';
       } else {
-        textNote.textContent = 'Drag across the text on the page to select it, then copy as usual.';
+        textNote.textContent = 'Switching a kind on marks it over the page. Either kind can be selected and copied, marked or not.';
       }
     };
     syncTextAvailability();
@@ -153,7 +152,7 @@ const viewer = {
       ),
       section('Text',
         showPdfText, showOcrText, textNote,
-        hint('Both kinds of text can be selected and copied on the page. With both switched on, the recognised words sit on top.'),
+        hint('Both kinds of text can be selected and copied on the page. Switching one on marks it, blue for the PDF’s own text and green for recognised words.'),
       ),
       section('Moving around',
         hint('Wheel scrolls · Shift and wheel moves sideways · hold the middle mouse button '
