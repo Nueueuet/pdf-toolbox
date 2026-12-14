@@ -174,10 +174,20 @@ function splitWords(line) {
   const parts = text.split(/\s+/).filter(Boolean);
   if (parts.length <= 1) return [{ text, x: line.x, y: line.y, w: line.w, h: line.h }];
 
-  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  /*
+   * Each word's share of the line by how wide it actually sets, not by how many
+   * letters it has: "Baumanagement" is twice the box "und" needs, and an equal
+   * share per letter put every word after it too far to the left — which is
+   * exactly where a selection then ended.
+   */
+  const ctx = (splitWords.canvas ??= document.createElement('canvas')).getContext('2d');
+  ctx.font = '100px sans-serif';
+  const widths = parts.map((part) => ctx.measureText(part).width || part.length);
+  const total = widths.reduce((sum, width) => sum + width, 0) || 1;
+
   let used = 0;
   return parts.map((part, index) => {
-    const share = part.length / total;
+    const share = widths[index] / total;
     const token = {
       text: part + (index < parts.length - 1 ? ' ' : ''),
       x: line.x + line.w * used,

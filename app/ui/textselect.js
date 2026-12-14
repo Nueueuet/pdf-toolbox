@@ -21,7 +21,6 @@
  */
 
 import { orderRows } from '../core/geometry.js';
-import { OCR_MARGIN } from '../core/ocr.js';
 
 /** How much more a line above or below counts than a column to the side. */
 const LINE_WEIGHT = 4;
@@ -82,17 +81,45 @@ function nearestWord(layer, x, y) {
  * @param {HTMLElement} layer a `.textlayer`
  */
 function wordOnLine(layer, x, y) {
-  let best = null;
+  let containing = null;
+  let nearest = null;
   for (const span of layer.querySelectorAll('.ocrword')) {
     if (!span.firstChild) continue;
     const box = span.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) continue;
     const dy = Math.abs(y - (box.top + box.height / 2));
     if (dy > Math.max(12, box.height * 0.6)) continue;
-    const dx = x < box.left ? box.left - x : Math.max(0, x - box.right);
-    if (!best || dx < best.dx) best = { span, dx };
+
+    if (x >= box.left && x <= box.right) {
+      // Of two boxes under the pointer, the tighter one is the word: the other
+      // is a tall block that happens to enclose it.
+      const area = box.width * box.height;
+      if (!containing || area < containing.area) containing = { span, area };
+      continue;
+    }
+    const dx = x < box.left ? box.left - x : x - box.right;
+    if (!nearest || dx < nearest.dx) nearest = { span, dx };
   }
-  return best?.span ?? null;
+  return containing?.span ?? nearest?.span ?? null;
+}
+
+/**
+ * The measured widths of a recognised word's characters.
+ *
+ * @returns {{widths: number[], total: number}}
+ */
+function ocrMetrics(span) {
+  const style = getComputedStyle(span);
+  const ctx = (ocrMetrics.canvas ??= document.createElement('canvas')).getContext('2d');
+  ctx.font = `${parseFloat(style.fontSize)}px ${style.fontFamily}`;
+  const widths = [];
+  let total = 0;
+  for (const ch of span.textContent) {
+    const width = ctx.measureText(ch).width;
+    widths.push(width);
+    total += width;
+  }
+  return { widths, total: total || 1 };
 }
 
 /**
@@ -109,26 +136,36 @@ function ocrCaret(span, clientX) {
   const text = span.textContent;
   const box = span.getBoundingClientRect();
   if (!text) return 0;
-  const style = getComputedStyle(span);
-  const ctx = (ocrCaret.canvas ??= document.createElement('canvas')).getContext('2d');
-  ctx.font = `${parseFloat(style.fontSize)}px ${style.fontFamily}`;
-
-  const widths = [];
-  let total = 0;
-  for (const ch of text) {
-    const width = ctx.measureText(ch).width;
-    widths.push(width);
-    total += width;
-  }
-  if (total <= 0) return text.length;
+  const { widths, total } = ocrMetrics(span);
 
   const want = Math.min(Math.max(clientX - box.left, 0), box.width);
   let run = 0;
-  for (let index = 0; index < text.length; index++) {
+  for (let index = 0; index < widths.length; index++) {
     if (want < ((run + widths[index] / 2) / total) * box.width) return index;
     run += widths[index];
   }
-  return text.length;
+  return widths.length;
+}
+
+/**
+ * The box that the characters between two offsets of a recognised word occupy.
+ *
+ * The selection bar is drawn from this rather than from the browser's rectangle
+ * for the range: inside a stretched word that rectangle is the whole word at
+ * best and nonsense at worst, so a bar ended somewhere other than the letters
+ * that were marked.
+ */
+function ocrPiece(span, start, end) {
+  const box = span.getBoundingClientRect();
+  const { widths, total } = ocrMetrics(span);
+  const before = widths.slice(0, start).reduce((sum, width) => sum + width, 0);
+  const inside = widths.slice(start, end).reduce((sum, width) => sum + width, 0);
+  return {
+    left: box.left + (before / total) * box.width,
+    right: box.left + ((before + inside) / total) * box.width,
+    top: box.top,
+    bottom: box.bottom,
+  };
 }
 
 /**
@@ -245,11 +282,17 @@ function paintSelection() {
       if (!fromStart) part.setStart(range.startContainer, range.startOffset);
       if (!toEnd) part.setEnd(range.endContainer, range.endOffset);
       if (!part.toString().trim()) continue;
-      const { left, right, top, bottom } = part.getBoundingClientRect();
-      // Recognition boxes its words with a margin around the ink; taken off
-      // again here, except where the selection ends inside the word.
-      const pad = span.classList.contains('ocrword') ? (bottom - top) * OCR_MARGIN : 0;
-      const piece = { left: left + (fromStart ? pad : 0), right: right - (toEnd ? pad : 0), top: top + pad, bottom: bottom - pad };
+      let piece;
+      if (span.classList.contains('ocrword') && span.firstChild) {
+        // Measured from the letters, not from the browser's rectangle for the
+        // range: see ocrPiece.
+        const start = fromStart ? 0 : part.startOffset;
+        const end = toEnd ? (span.firstChild.nodeValue?.length ?? 0) : part.endOffset;
+        piece = ocrPiece(span, start, end);
+      } else {
+        const { left, right, top, bottom } = part.getBoundingClientRect();
+        piece = { left, right, top, bottom };
+      }
       if (piece.right - piece.left > 0.5) pieces.push(piece);
     }
 
