@@ -139,6 +139,21 @@ function layoutTextLayer(el, page, scale) {
   el.style.transform = `scale(${scale}) ${box.turn}`.trim();
 }
 
+/**
+ * Lays the recognised words over the page as it is shown, not turned.
+ *
+ * @param {HTMLElement} el the `.ocrtextlayer`
+ * @param {object} page
+ * @param {number} scale
+ */
+function layoutOcrLayer(el, page, scale) {
+  if (!el || !page) return;
+  const { w, h } = pageSize(page);
+  el.style.width = `${w}px`;
+  el.style.height = `${h}px`;
+  el.style.transform = `scale(${scale})`;
+}
+
 /** True for a page that is a sheet rather than a page: a plan, a poster. */
 function isBigSheet(page) {
   if (!page) return false;
@@ -621,6 +636,9 @@ export class PageViewer {
     const frame = h('div.viewer__page', { dataset: { id: page.id, w: String(w), h: String(ph) } },
       h('div.viewer__canvas'),
       h('div.textlayer'),
+      // The recognised words, upright over the page rather than inside the
+      // turned text layer.
+      h('div.textlayer.ocrtextlayer'),
       // Above the page and below the annotations: it is a check on what OCR
       // read, so it has to be visible over the ink it claims to describe.
       h('div.inspectlayer'),
@@ -756,20 +774,18 @@ export class PageViewer {
     clear(host);
     if (!this.inspect || !page) return;
 
-    const groups = [
-      ['existing', page.meta?.ocrTextBoxesList ?? []],
-      ['ocr', (page.ocr?.words ?? []).map((word) => ({ x: word.x, y: word.y, w: word.w, h: word.h, text: word.text }))],
-    ];
+    // Only what OCR read. Before a run there is nothing to show, and the text
+    // the PDF already carried has its own switch (Viewer → Text) where it can
+    // also be selected.
+    const words = page.ocr?.words ?? [];
+    if (words.length === 0) return;
 
-    for (const [kind, boxes] of groups) {
-      for (const box of boxes) {
-        // Nothing to draw a box around.
-        if (box.w <= 0 || box.h <= 0) continue;
-        host.appendChild(h(`div.inspectbox.inspectbox--${kind}`, {
-          style: markStyle(box, frame),
-          title: box.text ? `Recognised: ${box.text}` : 'Text the PDF already had',
-        }));
-      }
+    for (const word of words) {
+      if (word.w <= 0 || word.h <= 0) continue;
+      host.appendChild(h('div.inspectbox.inspectbox--ocr', {
+        style: markStyle(word, frame),
+        title: `Recognised: ${word.text}`,
+      }));
     }
   }
 
@@ -964,6 +980,7 @@ export class PageViewer {
         el.style.transform = `scale(${scale})`;
       }
       layoutTextLayer(frame.querySelector('.textlayer'), this.ws.pageById(id), scale);
+      layoutOcrLayer(frame.querySelector('.ocrtextlayer'), this.ws.pageById(id), scale);
 
       // A page whose bitmap was drawn for a very different scale is redrawn at
       // once, so a big jump in zoom does not show a blown-up picture even for a
@@ -1395,6 +1412,7 @@ export class PageViewer {
       this.drawCost.set(id, performance.now() - started);
 
       await this.buildTextLayer(frame, page, token);
+      await this.buildOcrLayer(frame, page);
     } catch (err) {
       if (err?.name !== 'RenderingCancelledException') console.error('viewer paint failed', err);
     } finally {
@@ -1433,41 +1451,52 @@ export class PageViewer {
 
   /** Selectable text over the page — a viewer that cannot copy is half a viewer. */
   async buildTextLayer(frame, page, token) {
-    const layer = frame.querySelector('.textlayer');
+    const layer = frame.querySelector('.textlayer:not(.ocrtextlayer)');
     clear(layer);
 
     const source = this.ws.source(page);
-    const hasOcr = Boolean(page.ocr?.words?.length);
     const hasPdfText = source?.kind === 'pdf' && !page.rasterId;
-    if (!hasPdfText && !hasOcr) return;
+    if (!hasPdfText) return;
+
+    const { viewport } = await viewportFor(this.ws, page, 1);
+    layer.style.setProperty('--scale-factor', '1');
+    layer.hidden = false;
+
+    const pdfPage = await source.doc.getPage(page.srcIndex + 1);
+    if (token !== this.renderToken) return;
+    await new TextLayer({
+      textContentSource: pdfPage.streamTextContent(),
+      container: layer,
+      viewport: pdfPage.getViewport({ scale: 1, rotation: totalQuarter(page) }),
+    }).render();
+    fitTextWidths(layer);
+    sortIntoReadingOrder(layer);
+    layer.hidden = this.textSources?.pdf === false;
+  }
+
+  /**
+   * The recognised words, laid over the page as it is shown.
+   *
+   * A layer of their own, not part of the turned text layer: recognition reads
+   * the page upright, and placing its words inside a layer that is then turned
+   * as a whole put every one of them at right angles to the ink. Here they keep
+   * the orientation they were read in, which is also what makes them selectable
+   * word by word.
+   */
+  async buildOcrLayer(frame, page) {
+    const layer = frame.querySelector('.ocrtextlayer');
+    if (!layer) return;
+    clear(layer);
+    layer.style.setProperty('--scale-factor', '1');
+    const words = page.ocr?.words ?? [];
+    if (words.length === 0) { layer.hidden = true; return; }
 
     const { viewport } = await viewportFor(this.ws, page, 1);
     const mapper = makeMapper(viewport, page);
-    layer.style.setProperty('--scale-factor', '1');
-
-    // Two kinds of text in one page-shaped layer, kept apart: the PDF's own and
-    // what OCR read. Each can be shown on its own, so a selection is never two
-    // copies of the same word.
-    const pdfLayer = h('div.textsource.textsource--pdf');
-    const ocrLayer = h('div.textsource.textsource--ocr');
-    layer.append(pdfLayer, ocrLayer);
-
-    if (hasPdfText) {
-      const pdfPage = await source.doc.getPage(page.srcIndex + 1);
-      if (token !== this.renderToken) return;
-      await new TextLayer({
-        textContentSource: pdfPage.streamTextContent(),
-        container: pdfLayer,
-        viewport: pdfPage.getViewport({ scale: 1, rotation: totalQuarter(page) }),
-      }).render();
-      fitTextWidths(pdfLayer);
-      sortIntoReadingOrder(pdfLayer);
-    }
-    if (hasOcr) {
-      appendOcrText(ocrLayer, page, mapper.displayWidth, mapper.displayHeight, totalQuarter(page));
-      sortIntoReadingOrder(ocrLayer);
-    }
-    this.showTextSources(frame);
+    layer.hidden = false;
+    appendOcrText(layer, page, mapper.displayWidth, mapper.displayHeight, 0);
+    sortIntoReadingOrder(layer);
+    layer.hidden = this.textSources?.ocr !== true;
   }
 
   /** Shows the chosen kinds of text over every page (or just one frame). */
@@ -1476,8 +1505,8 @@ export class PageViewer {
     const showOcr = this.textSources?.ocr === true;
     const frames = frame ? [frame] : this.frames.values();
     for (const target of frames) {
-      const pdfLayer = target.querySelector('.textsource--pdf');
-      const ocrLayer = target.querySelector('.textsource--ocr');
+      const pdfLayer = target.querySelector('.textlayer:not(.ocrtextlayer)');
+      const ocrLayer = target.querySelector('.ocrtextlayer');
       if (pdfLayer) pdfLayer.hidden = !showPdf;
       if (ocrLayer) ocrLayer.hidden = !showOcr;
     }

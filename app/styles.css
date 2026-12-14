@@ -768,13 +768,13 @@ button { font: inherit; }
 }
 
 .inspectbox--existing {
-  background: rgba(22, 163, 74, .16);
-  outline: 1px solid rgba(22, 163, 74, .65);
+  background: rgba(100, 116, 139, .14);
+  outline: 1px solid rgba(100, 116, 139, .6);
 }
 
 .inspectbox--ocr {
-  background: rgba(245, 158, 11, .2);
-  outline: 1px solid rgba(217, 119, 6, .8);
+  background: rgba(22, 163, 74, .18);
+  outline: 1px solid rgba(22, 163, 74, .75);
 }
 
 .ocrsummary { display: flex; flex-direction: column; gap: 6px; }
@@ -1171,14 +1171,6 @@ button { font: inherit; }
   user-select: text;
   -webkit-user-select: text;
 }
-
-/* The PDF's own text and the text OCR read live in separate boxes over the
-   page, so either can be shown without the other being selected as well. */
-.textsource {
-  position: absolute;
-  inset: 0;
-}
-.textsource[hidden] { display: none; }
 
 /*
  * The browser's highlight is hidden; textselect.js draws the selection as

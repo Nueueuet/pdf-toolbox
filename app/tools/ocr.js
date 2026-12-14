@@ -61,6 +61,42 @@ const ocr = {
       onchange: (on) => ctx.app.setOcrInspect(on),
     });
 
+    // Which text is laid over the page. The PDF's own text is there from the
+    // start; the recognised text becomes selectable only once it exists, so the
+    // switch is dead until a run has finished.
+    const view = ctx.app.viewer;
+    const showPdfText = checkbox({
+      label: 'Show the PDF’s own text',
+      checked: view.textSources?.pdf !== false,
+      onchange: (on) => {
+        view.setTextSources({ pdf: on });
+        ctx.app.persistViewerSettings();
+      },
+    });
+    const showOcrText = checkbox({
+      label: 'Show recognised text',
+      checked: view.textSources?.ocr === true,
+      onchange: (on) => {
+        view.setTextSources({ ocr: on });
+        ctx.app.persistViewerSettings();
+      },
+    });
+    const resultNote = h('p.hint');
+    const syncResult = () => {
+      const hasOcr = ctx.ws.pages.some((page) => page.ocr?.words?.length);
+      showOcrText.querySelector('input').disabled = !hasOcr;
+      inspect.querySelector('input').disabled = !hasOcr;
+      showOcrText.checked = hasOcr && view.textSources?.ocr === true;
+      if (!hasOcr) {
+        if (ctx.app.ocrInspect) ctx.app.setOcrInspect(false);
+        resultNote.textContent = 'Nothing recognised yet — both switches become usable after a run.';
+      } else {
+        resultNote.textContent = 'Drag across the page to select text; the PDF’s own text and the recognised text can both be copied.';
+      }
+    };
+    syncResult();
+    ctx.onClose(ctx.ws.on('ocr', syncResult));
+
     const startBtn = primary('Recognise text', { onclick: () => run() });
     const cancelBtn = button('Cancel', { tone: 'danger', onclick: () => abort?.abort() });
     cancelBtn.hidden = true;
@@ -211,7 +247,7 @@ const ocr = {
         progressWrap,
         status,
       ),
-      section('Result', includeInExport, inspect,
+      section('Result', includeInExport, showPdfText, showOcrText, inspect, resultNote,
         hint('The page itself is never altered. The recognised words go into the saved PDF as an invisible layer, so it looks identical but the text can be selected and searched.'),
         buttonRow(button('Discard recognised text', { onclick: clearAll })),
       ),
@@ -231,9 +267,6 @@ export async function scanPages(ws, pages, onEach) {
     try {
       const analysis = await analysePage(ws, page);
       page.meta.ocrScan = analysis.verdict;
-      // Kept for the inspection overlay, which draws the text the PDF already
-      // had beside the text recognition added.
-      page.meta.ocrTextBoxesList = analysis.textBoxes;
       onEach?.(page);
     } catch (err) {
       console.error('page analysis failed', err);

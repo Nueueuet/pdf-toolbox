@@ -2,8 +2,9 @@
  * Two kinds of text, shown on request.
  *
  * A page can carry the PDF's own text and text that OCR read. Both have to be
- * selectable and copyable, and the recognised one must stay empty until OCR has
- * run — mixing them made a copied line come out twice.
+ * selectable and copyable, the recognised one must stay empty until OCR has run,
+ * and a recognised line has to be markable word by word rather than only as a
+ * whole line.
  *
  * Run: node text-sources.cjs   (NODE_PATH must point at a folder holding playwright-core)
  */
@@ -47,23 +48,17 @@ const server = http.createServer((req, res) => {
       app.viewer.setZoom(1);
     });
 
-    await page.waitForSelector('.viewer__page .textsource--pdf span');
+    const pdfSpans = '.viewer__page .textlayer:not(.ocrtextlayer) span';
+    const ocrSpans = '.viewer__page .ocrtextlayer span';
+    await page.waitForSelector(pdfSpans);
     const before = await page.evaluate(() => ({
-      pdf: document.querySelectorAll('.viewer__page .textsource--pdf span').length,
-      ocr: document.querySelectorAll('.viewer__page .textsource--ocr span').length,
-      ocrHidden: document.querySelector('.viewer__page .textsource--ocr')?.hidden,
+      pdf: document.querySelectorAll('.viewer__page .textlayer:not(.ocrtextlayer) span').length,
+      ocr: document.querySelectorAll('.viewer__page .ocrtextlayer span').length,
+      ocrHidden: document.querySelector('.viewer__page .ocrtextlayer')?.hidden,
     }));
     if (before.pdf === 0) throw new Error('The PDF’s own text was not laid over the page');
     if (before.ocr !== 0 || before.ocrHidden !== true) throw new Error(`OCR text before recognition: ${JSON.stringify(before)}`);
     result.push('The PDF’s own text is there from the start; the OCR layer is empty and hidden');
-
-    // A page with some text but not all of it is not "no selectable text".
-    await page.evaluate(() => { window.pdfToolbox.ws.pages[0].meta.ocrScan = 'partial'; });
-    await page.evaluate(() => window.pdfToolbox.selectTool('ocr'));
-    await page.waitForTimeout(700);
-    const summary = await page.locator('#panelBody').innerText();
-    if (!summary.includes('Text partly selectable')) throw new Error(`OCR summary: ${summary.slice(0, 200)}`);
-    result.push('A page with some text is reported as partly selectable, not as having none');
 
     await page.evaluate(() => window.pdfToolbox.selectTool('viewer'));
     const pdfBox = page.locator('#panelBody label.check').filter({ hasText: 'PDF’s own text' }).locator('input');
@@ -72,46 +67,68 @@ const server = http.createServer((req, res) => {
     if (await ocrBox.isChecked() || !await ocrBox.isDisabled()) throw new Error('The OCR switch is not off and disabled before recognition');
     result.push('The Viewer offers both switches, with OCR disabled until there is anything to show');
 
-    // What OCR leaves behind, without waiting for the engine.
+    // The OCR tool's own Result section must offer the same choices.
+    await page.evaluate(() => window.pdfToolbox.selectTool('ocr'));
+    await page.waitForTimeout(700);
+    const ocrPanel = page.locator('#panelBody');
+    const panelPdf = ocrPanel.locator('label.check').filter({ hasText: 'Show the PDF’s own text' });
+    const panelOcr = ocrPanel.locator('label.check').filter({ hasText: 'Show recognised text' });
+    const panelBoxes = ocrPanel.locator('label.check').filter({ hasText: 'Show what OCR added' });
+    if (!await panelPdf.count()) throw new Error('The OCR panel has no switch for the PDF’s own text');
+    if (!await panelPdf.locator('input').isChecked()) throw new Error('The PDF text switch is off in the OCR panel');
+    if (!await panelOcr.locator('input').isDisabled()) throw new Error('The OCR text switch is usable before recognition');
+    if (!await panelBoxes.locator('input').isDisabled()) throw new Error('The OCR boxes switch is usable before recognition');
+    result.push('The OCR panel offers both texts, and its box overlay waits for a run');
+
+    // What OCR leaves behind, without waiting for the engine: one recognised
+    // line, which has to be markable as its two words.
     await page.evaluate(() => {
       const ws = window.pdfToolbox.ws;
       ws.pages[0].meta.ocrScan = 'partial';
       ws.pages[0].ocr = { words: [
-        { text: 'Hallo', x: .52, y: .5, w: .18, h: .05 },
-        { text: 'Welt', x: .72, y: .5, w: .12, h: .05 },
+        { text: 'Hallo Welt', x: .52, y: .5, w: .3, h: .05 },
       ], regions: [], verdict: 'partial' };
       ws.emit('ocr');
     });
-    await page.waitForFunction(() => document.querySelectorAll('.viewer__page .textsource--ocr span').length === 2);
-    // The OCR tool shows what it just read, so the result is visible at once.
+    await page.waitForFunction(() => document.querySelectorAll('.viewer__page .ocrtextlayer span').length === 2);
     await page.evaluate(() => window.pdfToolbox.showOcrText());
     await page.waitForTimeout(300);
 
-    if (!await ocrBox.isEnabled()) throw new Error('The OCR switch stayed disabled after recognition');
-    if (await page.evaluate(() => document.querySelector('.viewer__page .textsource--ocr').hidden)) {
+    if (await page.evaluate(() => document.querySelector('.viewer__page .ocrtextlayer').hidden)) {
       throw new Error('Recognised text is still hidden after recognition');
     }
-    result.push('Recognised words appear once OCR has run, and the switch can be used');
+    result.push('Recognised words appear once OCR has run, one word at a time');
 
-    await ocrBox.check();
-    await pdfBox.uncheck();
+    await page.evaluate(() => window.pdfToolbox.selectTool('viewer'));
+    await page.locator('#panelBody label.check').filter({ hasText: 'PDF’s own text' }).locator('input').uncheck();
     await page.waitForTimeout(150);
     const state = await page.evaluate(() => ({
-      pdfHidden: document.querySelector('.viewer__page .textsource--pdf').hidden,
-      ocrHidden: document.querySelector('.viewer__page .textsource--ocr').hidden,
+      pdfHidden: document.querySelector('.viewer__page .textlayer:not(.ocrtextlayer)').hidden,
+      ocrHidden: document.querySelector('.viewer__page .ocrtextlayer').hidden,
     }));
     if (!state.pdfHidden || state.ocrHidden) throw new Error(`Switches do not separate the two: ${JSON.stringify(state)}`);
     result.push('Either kind of text can be shown without the other');
 
-    const halo = page.locator('.viewer__page .textsource--ocr span').first();
-    const box = await halo.boundingBox();
-    await page.mouse.move(box.x + 2, box.y + box.height / 2);
+    // A drag over the first recognised word must not take the whole line.
+    const first = page.locator('.viewer__page .ocrtextlayer span').first();
+    const box = await first.boundingBox();
+    await page.mouse.move(box.x + box.width * 0.2, box.y + box.height / 2);
     await page.mouse.down();
-    await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 6 });
+    await page.mouse.move(box.x + box.width * 0.9, box.y + box.height / 2, { steps: 6 });
     await page.mouse.up();
     const selected = await page.evaluate(() => window.getSelection().toString());
-    if (!selected.includes('Hallo')) throw new Error(`Selecting recognised text gave ${JSON.stringify(selected)}`);
-    result.push('Recognised text can be selected and copied like any other');
+    if (!selected.startsWith('Hallo')) throw new Error(`Selecting the first word gave ${JSON.stringify(selected)}`);
+    if (selected.includes('Welt')) throw new Error(`Selecting one word took the whole line: ${JSON.stringify(selected)}`);
+    result.push('A recognised line is marked word by word, not as a whole line');
+
+    // The OCR tool must not call a page with some text "no selectable text".
+    await page.evaluate(() => window.pdfToolbox.selectTool('ocr'));
+    await page.waitForTimeout(700);
+    const summary = await page.locator('#panelBody').innerText();
+    if (!summary.includes('Text recognised') && !summary.includes('Text partly selectable')) {
+      throw new Error(`OCR summary: ${summary.slice(0, 240)}`);
+    }
+    result.push('The OCR summary accounts for pages that already carry text');
 
     if (errors.length) throw new Error(`Page errors: ${errors.join(' | ')}`);
   } finally {

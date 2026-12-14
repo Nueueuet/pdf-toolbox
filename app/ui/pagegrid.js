@@ -131,6 +131,11 @@ export class PageGrid {
     shell.querySelector('.pcard__ocrlayer')?.remove();
     if (!this.ocrInspect) return;
 
+    // Only what OCR read, and only once it has read something: green marks a
+    // recognised word, so before a run there is nothing to mark.
+    const words = page.ocr?.words ?? [];
+    if (words.length === 0) return;
+
     const width = shell.clientWidth;
     const height = shell.clientHeight;
     if (!width || !height) return;
@@ -142,8 +147,7 @@ export class PageGrid {
     const ctx = layer.getContext('2d');
 
     const boxes = [
-      ['rgba(22, 163, 74, .18)', 'rgba(22, 163, 74, .7)', page.meta?.ocrTextBoxesList ?? []],
-      ['rgba(245, 158, 11, .22)', 'rgba(217, 119, 6, .85)', page.ocr?.words ?? []],
+      ['rgba(22, 163, 74, .18)', 'rgba(22, 163, 74, .7)', words],
     ];
     for (const [fill, stroke, list] of boxes) {
       ctx.fillStyle = fill;

@@ -161,6 +161,36 @@ export function unturnWord(word, quarter) {
 }
 
 /**
+ * One recognised line as the words it holds.
+ *
+ * Recognition reports a line as a single box with its text, so marking a word
+ * inside it would mean marking the whole line. Each word gets its share of the
+ * box in proportion to its letters, and carries the space that follows it, so a
+ * selection copied out reads as words rather than run together.
+ */
+function splitWords(line) {
+  const text = String(line.text ?? '').trim();
+  if (!text) return [];
+  const parts = text.split(/\s+/).filter(Boolean);
+  if (parts.length <= 1) return [{ text, x: line.x, y: line.y, w: line.w, h: line.h }];
+
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  let used = 0;
+  return parts.map((part, index) => {
+    const share = part.length / total;
+    const token = {
+      text: part + (index < parts.length - 1 ? ' ' : ''),
+      x: line.x + line.w * used,
+      y: line.y,
+      w: line.w * share,
+      h: line.h,
+    };
+    used += share;
+    return token;
+  });
+}
+
+/**
  * @param {HTMLElement} container a `.textlayer` element, laid out in page points
  * @param {object} page
  * @param {number} displayWidth page width in points, as shown
@@ -178,20 +208,22 @@ export function appendOcrText(container, page, displayWidth, displayHeight, quar
   const layerHeight = turned ? displayWidth : displayHeight;
 
   const placed = [];
-  for (const word of words) {
-    if (!word.text?.trim()) continue;
-    const at = unturnWord(word, quarter);
+  for (const line of words) {
+    if (!line.text?.trim()) continue;
+    for (const token of splitWords(line)) {
+      const at = unturnWord(token, quarter);
 
-    const span = document.createElement('span');
-    span.className = 'ocrword';
-    span.textContent = word.text;
-    span.style.left = `${at.x * layerWidth}px`;
-    span.style.top = `${at.y * layerHeight}px`;
-    // Font size follows the recognised box height, so a selection highlight
-    // covers the ink rather than floating above or below it.
-    span.style.fontSize = `${Math.max(1, at.h * layerHeight)}px`;
-    container.appendChild(span);
-    placed.push([span, at.w * layerWidth]);
+      const span = document.createElement('span');
+      span.className = 'ocrword';
+      span.textContent = token.text;
+      span.style.left = `${at.x * layerWidth}px`;
+      span.style.top = `${at.y * layerHeight}px`;
+      // Font size follows the recognised box height, so a selection highlight
+      // covers the ink rather than floating above or below it.
+      span.style.fontSize = `${Math.max(1, at.h * layerHeight)}px`;
+      container.appendChild(span);
+      placed.push([span, at.w * layerWidth]);
+    }
   }
 
   /*
