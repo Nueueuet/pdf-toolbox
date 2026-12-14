@@ -15,6 +15,9 @@ import { toast } from '../ui/toast.js';
 /** Where a page stands, for the grid badges and the summary. */
 export function ocrStatusOf(page) {
   if (page.ocr?.words?.length) return 'done';
+  // Some text, but not over all of the ink: the page can be selected from in
+  // places only, which is not the same as "already selectable text".
+  if (page.meta?.ocrScan === 'partial') return 'partial';
   if (page.ocr?.skipped || page.meta?.ocrScan === 'text' || page.meta?.ocrScan === 'empty') return 'not-needed';
   if (page.meta?.ocrScan) return 'pending';
   return 'unknown';
@@ -22,6 +25,7 @@ export function ocrStatusOf(page) {
 
 export const OCR_STATUS_LABEL = {
   done: 'Text recognised',
+  partial: 'Text partly selectable',
   'not-needed': 'Already selectable text',
   pending: 'No selectable text yet',
   unknown: 'Not checked yet',
@@ -67,11 +71,11 @@ const ocr = {
     // ---------------------------------------------------------------- summary
 
     const renderSummary = () => {
-      const counts = { done: 0, 'not-needed': 0, pending: 0, unknown: 0 };
+      const counts = { done: 0, partial: 0, 'not-needed': 0, pending: 0, unknown: 0 };
       for (const page of ctx.ws.pages) counts[ocrStatusOf(page)]++;
 
       clear(summary);
-      for (const key of ['done', 'pending', 'not-needed', 'unknown']) {
+      for (const key of ['done', 'partial', 'pending', 'not-needed', 'unknown']) {
         if (counts[key] === 0) continue;
         summary.appendChild(h('div.ocrsummary__row',
           h(`span.ocrdot.ocrdot--${key}`),
@@ -159,6 +163,9 @@ const ocr = {
 
         const cancelled = abort.signal.aborted;
         setRunning(false);
+        // The recognised words are what the user waited for; show them over the
+        // page, where they can be selected and copied.
+        if (recognised > 0) ctx.app.showOcrText();
         toast(
           cancelled
             ? `Cancelled — ${done} of ${pages.length} pages kept`

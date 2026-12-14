@@ -798,6 +798,7 @@ button { font: inherit; }
 }
 
 .ocrdot--done { background: #16a34a; border-color: #16a34a; }
+.ocrdot--partial { background: linear-gradient(90deg, #16a34a 50%, #f59e0b 50%); border-color: #d97706; }
 .ocrdot--pending { background: #f59e0b; border-color: #d97706; }
 .ocrdot--not-needed { background: #cbd5e1; border-color: #cbd5e1; }
 .ocrdot--unknown { background: transparent; border-style: dashed; }
@@ -1170,6 +1171,14 @@ button { font: inherit; }
   user-select: text;
   -webkit-user-select: text;
 }
+
+/* The PDF's own text and the text OCR read live in separate boxes over the
+   page, so either can be shown without the other being selected as well. */
+.textsource {
+  position: absolute;
+  inset: 0;
+}
+.textsource[hidden] { display: none; }
 
 /*
  * The browser's highlight is hidden; textselect.js draws the selection as

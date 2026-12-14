@@ -162,9 +162,11 @@ const copyText = {
         for (const [index, page] of pages.entries()) {
           progress.update(index / pages.length, `Page ${index + 1} of ${pages.length}`);
           const rows = await extractRows(ctx.ws, page);
-          // Recognised words count as text too, or copying a scan that OCR has
-          // just read would come back empty.
-          const lines = [...rows.map((cells) => cells.join(' ')), ...ocrLines(page)];
+          // Recognised words are the reason OCR was run; where they exist they
+          // are the text to copy. Adding the PDF's own words as well would put
+          // every line in twice on a page that has both.
+          const recognised = ocrLines(page);
+          const lines = recognised.length ? recognised : rows.map((cells) => cells.join(' '));
           if (lines.length === 0) continue;
           if (pages.length > 1) chunks.push(`--- page ${ctx.ws.indexOf(page.id) + 1} ---`);
           chunks.push(lines.join('\n'));
@@ -191,7 +193,7 @@ const copyText = {
       section(null, status),
       section('Copy everything', scope.el,
         buttonRow(primary('Copy text to clipboard', { onclick: copyAll })),
-        hint('Scanned pages hold no text, so nothing can be copied from them — there is no OCR here.'),
+        hint('Pages with their own text give that text. Pages OCR has read give the recognised words instead, so a scan is not copied twice.'),
       ),
     );
   },

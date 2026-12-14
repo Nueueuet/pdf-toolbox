@@ -239,10 +239,12 @@ export async function ocrPage(ws, page, { onProgress, signal } = {}) {
   throwIfAborted(signal);
 
   const words = [];
-  // A page with no text of its own is read whole. Cutting it into its patches
-  // of ink is only for keeping away from existing text; on a pure scan it just
-  // drops whatever is too small to be a patch ("Fax", a page number).
-  const regions = analysis.verdict === 'none' ? [{ x: 0, y: 0, w: 1, h: 1 }] : analysis.regions;
+  // The whole page, always. Reading only the ink the PDF's own text does not
+  // cover left a scan with an old or partial text layer with fragments
+  // recognised: the printed words were declared "already there" and never read.
+  // The PDF's text and the recognised text are separate layers now, so a page
+  // can be read again in full without mixing the two.
+  const regions = [{ x: 0, y: 0, w: 1, h: 1 }];
   for (const [index, region] of regions.entries()) {
     throwIfAborted(signal);
 

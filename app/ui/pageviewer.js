@@ -245,6 +245,12 @@ export class PageViewer {
     this.detailToken = 0; // bumped so a detail that arrives late is dropped
     this.drawing = new Set(); // page ids being drawn right now
     this.editMode = 'select';
+    /**
+     * Which kinds of text are shown over the page: the PDF's own and what OCR
+     * read. Separate, because mixing them makes a copied word come out twice —
+     * and the recognised text must not appear before there is any.
+     */
+    this.textSources = { pdf: true, ocr: false };
 
     this.scroller = h('div.viewer__scroll', { tabindex: '0', 'aria-label': 'PDF document' });
     this.pages = h('div.viewer__pages');
@@ -1439,20 +1445,49 @@ export class PageViewer {
     const mapper = makeMapper(viewport, page);
     layer.style.setProperty('--scale-factor', '1');
 
+    // Two kinds of text in one page-shaped layer, kept apart: the PDF's own and
+    // what OCR read. Each can be shown on its own, so a selection is never two
+    // copies of the same word.
+    const pdfLayer = h('div.textsource.textsource--pdf');
+    const ocrLayer = h('div.textsource.textsource--ocr');
+    layer.append(pdfLayer, ocrLayer);
+
     if (hasPdfText) {
       const pdfPage = await source.doc.getPage(page.srcIndex + 1);
       if (token !== this.renderToken) return;
       await new TextLayer({
         textContentSource: pdfPage.streamTextContent(),
-        container: layer,
+        container: pdfLayer,
         viewport: pdfPage.getViewport({ scale: 1, rotation: totalQuarter(page) }),
       }).render();
+      fitTextWidths(pdfLayer);
+      sortIntoReadingOrder(pdfLayer);
     }
-    fitTextWidths(layer);
-    if (hasOcr) appendOcrText(layer, page, mapper.displayWidth, mapper.displayHeight, totalQuarter(page));
-    // Last, so recognised words take their place among the rest rather than
-    // being tacked on after everything.
-    sortIntoReadingOrder(layer);
+    if (hasOcr) {
+      appendOcrText(ocrLayer, page, mapper.displayWidth, mapper.displayHeight, totalQuarter(page));
+      sortIntoReadingOrder(ocrLayer);
+    }
+    this.showTextSources(frame);
+  }
+
+  /** Shows the chosen kinds of text over every page (or just one frame). */
+  showTextSources(frame = null) {
+    const showPdf = this.textSources?.pdf !== false;
+    const showOcr = this.textSources?.ocr === true;
+    const frames = frame ? [frame] : this.frames.values();
+    for (const target of frames) {
+      const pdfLayer = target.querySelector('.textsource--pdf');
+      const ocrLayer = target.querySelector('.textsource--ocr');
+      if (pdfLayer) pdfLayer.hidden = !showPdf;
+      if (ocrLayer) ocrLayer.hidden = !showOcr;
+    }
+  }
+
+  /** @param {{pdf?: boolean, ocr?: boolean}} next */
+  setTextSources(next = {}) {
+    this.textSources = { ...(this.textSources ?? { pdf: true, ocr: false }), ...next };
+    this.showTextSources();
+    this.handlers.onTextSources?.(this.textSources);
   }
 
   // -------------------------------------------------------------- navigation

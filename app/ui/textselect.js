@@ -4,15 +4,15 @@
  * A PDF's words are a scattering of absolutely positioned pieces, and most of a
  * page is the space between them: margins, column gutters, the inside of a
  * table, the gap after a short line. Pressing there gives the browser no word to
- * anchor to, so it anchors in the layer itself — at a position *between* two of
- * its children — and drags the selection through the pieces in the order the
+ * anchor to, so it anchors in the layer itself â€” at a position *between* two of
+ * its children â€” and drags the selection through the pieces in the order the
  * file happens to store them. On a form laid out in columns, a drag across two
  * lines came back with half the page, jumbled.
  *
  * So a press that lands on nothing is answered here instead: the nearest word is
  * found, then the nearest gap between two of its letters, and the selection is
  * made and extended by hand from there. A press that lands on a word is left to
- * the browser, which does that part exactly right — including double-click to
+ * the browser, which does that part exactly right â€” including double-click to
  * take a word and triple-click to take a line.
  *
  * The stylesheet does its half by making the layer itself unselectable while
@@ -27,14 +27,14 @@ import { OCR_MARGIN } from '../core/ocr.js';
 const LINE_WEIGHT = 4;
 
 /**
- * True for a run written at an angle — a watermark, a label up a margin.
+ * True for a run written at an angle â€” a watermark, a label up a margin.
  *
  * Such a run is skipped when looking for the word nearest a press, because the
  * rectangle it reports is not the shape it occupies. "unverbindlicher
  * Einzelblattausdruck" set corner to corner across a form reports a box 516 by
  * 516 on a page 595 wide: nearest to every point on the page, and the answer to
- * every press in every margin. The browser knows better — it hit-tests the
- * turned shape itself — so a press that really is on the watermark still lands
+ * every press in every margin. The browser knows better â€” it hit-tests the
+ * turned shape itself â€” so a press that really is on the watermark still lands
  * there and is handled the ordinary way.
  */
 function isTurned(span) {
@@ -50,8 +50,10 @@ function isTurned(span) {
  */
 function nearestWord(layer, x, y) {
   let best = null;
-  for (const span of layer.children) {
-    if (span.tagName !== 'SPAN' || span.classList.contains('endOfContent')) continue;
+  // Spans sit inside a source box (the PDF's own text, the recognised text),
+  // not directly in the layer, so they are looked up as descendants.
+  for (const span of layer.querySelectorAll('span')) {
+    if (span.classList.contains('endOfContent')) continue;
     if (!span.firstChild || span.firstChild.nodeType !== Node.TEXT_NODE) continue;
     if (isTurned(span)) continue;
     const box = span.getBoundingClientRect();
@@ -61,8 +63,29 @@ function nearestWord(layer, x, y) {
     const dy = y < box.top ? box.top - y : Math.max(0, y - box.bottom);
     /*
      * Pressing in the gutter between two columns, the word meant is the one on
-     * the same line as the pointer — not the nearer one a line above.
+     * the same line as the pointer â€” not the nearer one a line above.
      */
+    const distance = dy * LINE_WEIGHT + dx;
+    if (!best || distance < best.distance) best = { span, distance };
+  }
+  return best?.span ?? null;
+}
+
+/**
+ * The recognised word nearest a point, for dragging a selection across them.
+ * Their boxes are what can be hit-tested; their glyphs are stretched and are
+ * not reliable for caret positions.
+ *
+ * @param {HTMLElement} layer a `.textlayer`
+ */
+function ocrWordAt(layer, x, y) {
+  let best = null;
+  for (const span of layer.querySelectorAll('.ocrword')) {
+    if (!span.firstChild) continue;
+    const box = span.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) continue;
+    const dx = x < box.left ? box.left - x : Math.max(0, x - box.right);
+    const dy = y < box.top ? box.top - y : Math.max(0, y - box.bottom);
     const distance = dy * LINE_WEIGHT + dx;
     if (!best || distance < best.distance) best = { span, distance };
   }
@@ -74,7 +97,7 @@ function nearestWord(layer, x, y) {
  *
  * Measured letter by letter rather than asked of the browser: asked, it answers
  * for the point given, and the point given is in the empty space this is here to
- * get out of — it comes back with a position between two children of the layer,
+ * get out of â€” it comes back with a position between two children of the layer,
  * which is the very thing that makes a selection run away.
  *
  * @returns {{node: Text, offset: number}}
@@ -119,7 +142,7 @@ const WORD_GAP = 0.7;
  * The bars to draw for a selection: one per stretch of selected text on a line.
  *
  * The browser's own highlight is a box per piece, as tall as the piece's font
- * and drawn translucent — so on a page of pieces, lines overlap into darker
+ * and drawn translucent â€” so on a page of pieces, lines overlap into darker
  * bands and a tall handwritten figure covers its neighbours. Here the pieces of
  * a line are joined across word spaces (not across a column gutter), and where
  * two lines meet or overlap, both end at the middle between them.
@@ -168,9 +191,9 @@ function paintSelection() {
     if (!host.width || !host.height) continue;
 
     const pieces = [];
-    for (const span of layer.children) {
+    for (const span of layer.querySelectorAll('span')) {
       // shortcut: a run set at an angle gets no bar (its box is not its shape); draw quads if watermarks need marking.
-      if (span.tagName !== 'SPAN' || !span.firstChild || isTurned(span) || !range.intersectsNode(span)) continue;
+      if (!span.firstChild || isTurned(span) || !range.intersectsNode(span)) continue;
       part.selectNodeContents(span);
       const fromStart = range.compareBoundaryPoints(Range.START_TO_START, part) <= 0;
       const toEnd = range.compareBoundaryPoints(Range.END_TO_END, part) >= 0;
@@ -225,6 +248,23 @@ export function wireTextSelection(root) {
     if (!layer) return;
 
     layer.classList.add('is-selecting');
+
+    /*
+     * Recognised words are laid over their ink with a stretched box, and the
+     * browser's own caret arithmetic does not survive that stretch: a drag over
+     * one selects nothing. Whole words are taken here instead — which is what
+     * marking recognised text means in practice — while double- and triple-click
+     * stay with the browser, which takes a word or a line correctly.
+     */
+    const word = event.target.closest?.('span');
+    if (word?.classList?.contains('ocrword') && event.detail < 2) {
+      const node = word.firstChild;
+      if (!node) return;
+      window.getSelection().setBaseAndExtent(node, 0, node, 0);
+      dragging = { layer, word };
+      return;
+    }
+
     // On a word, the browser's own handling is better than anything here.
     if (event.target !== layer) return;
 
@@ -246,6 +286,21 @@ export function wireTextSelection(root) {
     // Dragging off the page keeps the last page dragged on, so the selection
     // grows to the edge rather than stopping dead at it.
     const layer = layerAt(event.clientX, event.clientY) ?? dragging.layer;
+
+    if (dragging.word) {
+      const target = ocrWordAt(layer, event.clientX, event.clientY) ?? dragging.word;
+      const words = [...layer.querySelectorAll('.ocrword')];
+      const from = words.indexOf(dragging.word);
+      const to = words.indexOf(target);
+      if (from < 0 || to < 0) return;
+      const start = (to >= from ? dragging.word : target).firstChild;
+      const end = (to >= from ? target : dragging.word).firstChild;
+      if (!start || !end) return;
+      event.preventDefault();
+      window.getSelection().setBaseAndExtent(start, 0, end, end.nodeValue?.length ?? 0);
+      return;
+    }
+
     const to = textPositionAt(layer, event.clientX, event.clientY);
     if (!to) return;
     event.preventDefault();
@@ -274,3 +329,4 @@ export function wireTextSelection(root) {
     window.removeEventListener('blur', onPointerUp);
   };
 }
+

@@ -858,9 +858,13 @@ PageGrid.prototype.addThumbTextLayer = async function addThumbTextLayer(page, sh
       container: layer,
       viewport: textViewport,
     }).render();
+    fitTextWidths(layer);
+  } else if (hasOcr) {
+    // One kind of text per page here: the PDF's own where there is any, the
+    // recognised words otherwise. Two copies over the same words would make a
+    // drag pick up each of them twice.
+    appendOcrText(layer, page, mapper.displayWidth, mapper.displayHeight, totalQuarter(page));
   }
-  fitTextWidths(layer);
-  if (hasOcr) appendOcrText(layer, page, mapper.displayWidth, mapper.displayHeight, totalQuarter(page));
   // What a drag across the page picks up follows the order these are in, and a
   // PDF stores its words in the order they were drawn rather than read.
   sortIntoReadingOrder(layer);

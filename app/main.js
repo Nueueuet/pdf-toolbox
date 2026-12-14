@@ -157,6 +157,7 @@ class App {
       this.viewer.layout = settings.layout;
       this.viewer.zoom = settings.zoom;
       this.viewer.scrollChangesPage = settings.scrollChangesPage;
+      this.viewer.textSources = { pdf: settings.textPdf !== false, ocr: settings.textOcr === true };
       if (this.mode === 'viewer') this.viewer.render();
       // The panel was built from the default while this was still being read, so
       // it would otherwise sit there showing an arrangement the viewer is not in.
@@ -1125,7 +1126,20 @@ class App {
 
   persistViewerSettings() {
     return saveViewerSettings({ layout: this.viewer.layout, zoom: this.viewer.zoom,
-      scrollChangesPage: this.viewer.scrollChangesPage });
+      scrollChangesPage: this.viewer.scrollChangesPage,
+      textPdf: this.viewer.textSources?.pdf !== false,
+      textOcr: this.viewer.textSources?.ocr === true });
+  }
+
+  /**
+   * Makes the recognised text selectable over the page.
+   *
+   * Called after OCR has read something: the words the user just waited for are
+   * otherwise present but not shown, and the page would look unchanged.
+   */
+  showOcrText() {
+    this.viewer.setTextSources({ ocr: true });
+    this.persistViewerSettings();
   }
 
   /**
