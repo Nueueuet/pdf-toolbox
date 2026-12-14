@@ -197,7 +197,7 @@ function splitWords(line) {
  * @param {number} displayHeight page height in points, as shown
  * @param {number} [quarter] how far the page is turned to be shown
  */
-export function appendOcrText(container, page, displayWidth, displayHeight, quarter = 0) {
+export function appendOcrText(container, page, displayWidth, displayHeight, quarter = 0, fontFamily = '') {
   const words = page.ocr?.words ?? [];
   if (words.length === 0) return 0;
 
@@ -207,10 +207,32 @@ export function appendOcrText(container, page, displayWidth, displayHeight, quar
   const layerWidth = turned ? displayHeight : displayWidth;
   const layerHeight = turned ? displayWidth : displayHeight;
 
-  const placed = [];
+  // One box per word, in reading order, so that a selection copied out runs the
+  // way the page reads rather than the way the recogniser stored it.
+  const tokens = [];
   for (const line of words) {
     if (!line.text?.trim()) continue;
-    for (const token of splitWords(line)) {
+    for (const token of splitWords(line)) tokens.push(token);
+  }
+  if (tokens.length === 0) return 0;
+
+  const rows = orderRows(tokens.map((token) => ({
+    token, left: token.x, mid: token.y + token.h / 2, height: token.h,
+  })));
+
+  /*
+   * Widths are measured with a canvas, not by laying the words out: the layer
+   * can then be built away from the page and swapped in whole. Built into the
+   * page instead, it was empty for as long as the build took, and on a slow
+   * document that is long enough to lose the selection somebody is making.
+   */
+  const ctx = (appendOcrText.canvas ??= document.createElement('canvas')).getContext('2d');
+  const family = fontFamily || 'sans-serif';
+  let placed = 0;
+
+  for (const [row, words2] of rows.entries()) {
+    if (row > 0) container.appendChild(document.createElement('br'));
+    for (const { token } of words2) {
       const at = unturnWord(token, quarter);
 
       const span = document.createElement('span');
@@ -220,23 +242,20 @@ export function appendOcrText(container, page, displayWidth, displayHeight, quar
       span.style.top = `${at.y * layerHeight}px`;
       // Font size follows the recognised box height, so a selection highlight
       // covers the ink rather than floating above or below it.
-      span.style.fontSize = `${Math.max(1, at.h * layerHeight)}px`;
+      const size = Math.max(1, at.h * layerHeight);
+      span.style.fontSize = `${size}px`;
+
+      ctx.font = `${size}px ${family}`;
+      const natural = ctx.measureText(token.text).width;
+      const want = at.w * layerWidth;
+      if (natural > 0) span.style.transform = `scaleX(${want / natural})`;
+
       container.appendChild(span);
-      placed.push([span, at.w * layerWidth]);
+      placed += 1;
     }
   }
 
-  /*
-   * Widths are matched in a second pass, on purpose. Reading offsetWidth forces
-   * layout, so measuring inside the loop would lay the page out once per word;
-   * appending everything first costs one reflow for the lot.
-   */
-  for (const [span, want] of placed) {
-    const natural = span.offsetWidth;
-    if (natural > 0) span.style.transform = `scaleX(${want / natural})`;
-  }
-
-  return placed.length;
+  return placed;
 }
 
 /** Recognised words as readable lines, for copying whole pages at once. */

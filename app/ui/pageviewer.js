@@ -518,6 +518,19 @@ export class PageViewer {
     // movement correcting another rather than simply not moving.
     await this.render({ keepScroll: offset !== null });
 
+    /*
+     * Text is rebuilt here rather than left to the paint: a page already drawn
+     * is not drawn again when only its text changed, which is exactly what
+     * recognition does — 91 pages of scan, none of them needing a new picture.
+     * Without this the recognised words existed but never reached the page.
+     */
+    for (const [id, frame] of this.frames) {
+      const shown = this.ws.pageById(id);
+      if (!shown) continue;
+      await this.buildTextLayer(frame, shown, this.renderToken);
+      await this.buildOcrLayer(frame, shown);
+    }
+
     const settled = this.frames.get(page.id);
     if (offset === null || !settled) return;
     const now = settled.getBoundingClientRect().top - this.scroller.getBoundingClientRect().top;
@@ -1455,10 +1468,22 @@ export class PageViewer {
   /** Selectable text over the page — a viewer that cannot copy is half a viewer. */
   async buildTextLayer(frame, page, token) {
     const layer = frame.querySelector('.textlayer:not(.ocrtextlayer)');
-    clear(layer);
-
     const source = this.ws.source(page);
     const hasPdfText = source?.kind === 'pdf' && !page.rasterId;
+
+    /*
+     * Rebuilt only when what it stands for changed. Painting happens for many
+     * reasons that have nothing to do with text, and clearing the layer on each
+     * of them would throw away a selection somebody is in the middle of making.
+     */
+    const sig = `${page.srcIndex}|${page.rasterId ?? ''}|${totalQuarter(page)}|${JSON.stringify(page.crop ?? null)}`;
+    if (layer.dataset.textsig === sig) {
+      layer.hidden = false;
+      layer.classList.toggle('is-shown', this.textSources?.pdf === true);
+      return;
+    }
+    clear(layer);
+    layer.dataset.textsig = sig;
     if (!hasPdfText) return;
 
     const { viewport } = await viewportFor(this.ws, page, 1);
@@ -1490,16 +1515,28 @@ export class PageViewer {
   async buildOcrLayer(frame, page) {
     const layer = frame.querySelector('.ocrtextlayer');
     if (!layer) return;
-    clear(layer);
-    layer.style.setProperty('--scale-factor', '1');
     const words = page.ocr?.words ?? [];
-    if (words.length === 0) { layer.hidden = true; return; }
+    // Same reason as the text layer: only rebuilt when the recognition changed.
+    const sig = `${page.ocr?.at ?? 0}|${words.length}|${totalQuarter(page)}|${JSON.stringify(page.crop ?? null)}`;
+    if (layer.dataset.ocrsig === sig) {
+      layer.hidden = this.textSources?.ocr !== true;
+      layer.classList.toggle('is-shown', this.textSources?.ocr === true);
+      return;
+    }
+    // The signature is set before the build, not after: another paint arriving
+    // while the viewport is being worked out then leaves the build alone.
+    layer.dataset.ocrsig = sig;
+    layer.style.setProperty('--scale-factor', '1');
+    if (words.length === 0) { clear(layer); layer.hidden = true; return; }
 
     const { viewport } = await viewportFor(this.ws, page, 1);
     const mapper = makeMapper(viewport, page);
-    layer.hidden = false;
-    appendOcrText(layer, page, mapper.displayWidth, mapper.displayHeight, 0);
-    sortIntoReadingOrder(layer);
+    // Built away from the page and swapped in whole: the layer is never seen
+    // half-filled, and a selection over it is never thrown away mid-build.
+    const host = document.createElement('div');
+    appendOcrText(host, page, mapper.displayWidth, mapper.displayHeight, 0, getComputedStyle(layer).fontFamily);
+    clear(layer);
+    while (host.firstChild) layer.appendChild(host.firstChild);
     layer.hidden = this.textSources?.ocr !== true;
     layer.classList.toggle('is-shown', this.textSources?.ocr === true);
   }

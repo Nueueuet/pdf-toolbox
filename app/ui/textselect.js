@@ -72,24 +72,63 @@ function nearestWord(layer, x, y) {
 }
 
 /**
- * The recognised word nearest a point, for dragging a selection across them.
- * Their boxes are what can be hit-tested; their glyphs are stretched and are
- * not reliable for caret positions.
+ * The recognised word on the pointer's line, nearest to it sideways.
+ *
+ * Recognition boxes overlap — a tall one round a stamp or a figure can sit over
+ * the words beside it — so plain hit-testing picks whichever happens to be on
+ * top. Taking the line first and the sideways distance second keeps a drag on
+ * the line it started on.
  *
  * @param {HTMLElement} layer a `.textlayer`
  */
-function ocrWordAt(layer, x, y) {
+function wordOnLine(layer, x, y) {
   let best = null;
   for (const span of layer.querySelectorAll('.ocrword')) {
     if (!span.firstChild) continue;
     const box = span.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) continue;
+    const dy = Math.abs(y - (box.top + box.height / 2));
+    if (dy > Math.max(12, box.height * 0.6)) continue;
     const dx = x < box.left ? box.left - x : Math.max(0, x - box.right);
-    const dy = y < box.top ? box.top - y : Math.max(0, y - box.bottom);
-    const distance = dy * LINE_WEIGHT + dx;
-    if (!best || distance < best.distance) best = { span, distance };
+    if (!best || dx < best.dx) best = { span, dx };
   }
   return best?.span ?? null;
+}
+
+/**
+ * Where a caret belongs in a recognised word for a given x.
+ *
+ * Measured, not asked of the browser: a recognised word's box is stretched over
+ * its ink, and the browser's caret arithmetic inside such a box comes back with
+ * the same position wherever it is asked. Character widths at the word's own
+ * font size give a position that follows the letters.
+ *
+ * @returns {number} offset in the word's text
+ */
+function ocrCaret(span, clientX) {
+  const text = span.textContent;
+  const box = span.getBoundingClientRect();
+  if (!text) return 0;
+  const style = getComputedStyle(span);
+  const ctx = (ocrCaret.canvas ??= document.createElement('canvas')).getContext('2d');
+  ctx.font = `${parseFloat(style.fontSize)}px ${style.fontFamily}`;
+
+  const widths = [];
+  let total = 0;
+  for (const ch of text) {
+    const width = ctx.measureText(ch).width;
+    widths.push(width);
+    total += width;
+  }
+  if (total <= 0) return text.length;
+
+  const want = Math.min(Math.max(clientX - box.left, 0), box.width);
+  let run = 0;
+  for (let index = 0; index < text.length; index++) {
+    if (want < ((run + widths[index] / 2) / total) * box.width) return index;
+    run += widths[index];
+  }
+  return text.length;
 }
 
 /**
@@ -264,10 +303,13 @@ export function wireTextSelection(root) {
      */
     const word = event.target.closest?.('span');
     if (word?.classList?.contains('ocrword') && event.detail < 2) {
-      const node = word.firstChild;
+      const layerOfWord = word.closest('.textlayer');
+      const start = wordOnLine(layerOfWord, event.clientX, event.clientY) ?? word;
+      const node = start.firstChild;
       if (!node) return;
-      window.getSelection().setBaseAndExtent(node, 0, node, 0);
-      dragging = { layer, word };
+      const offset = ocrCaret(start, event.clientX);
+      window.getSelection().setBaseAndExtent(node, offset, node, offset);
+      dragging = { layer, ocr: { span: start, offset } };
       return;
     }
 
@@ -293,17 +335,23 @@ export function wireTextSelection(root) {
     // grows to the edge rather than stopping dead at it.
     const layer = layerAt(event.clientX, event.clientY) ?? dragging.layer;
 
-    if (dragging.word) {
-      const target = ocrWordAt(layer, event.clientX, event.clientY) ?? dragging.word;
-      const words = [...layer.querySelectorAll('.ocrword')];
-      const from = words.indexOf(dragging.word);
+    if (dragging.ocr) {
+      const base = dragging.ocr.span.closest('.textlayer');
+      const target = wordOnLine(base, event.clientX, event.clientY) ?? dragging.ocr.span;
+      const words = [...(target.closest('.textlayer') ?? layer).querySelectorAll('.ocrword')];
+      const from = words.indexOf(dragging.ocr.span);
       const to = words.indexOf(target);
       if (from < 0 || to < 0) return;
-      const start = (to >= from ? dragging.word : target).firstChild;
-      const end = (to >= from ? target : dragging.word).firstChild;
+      const offset = ocrCaret(target, event.clientX);
+      const forward = to >= from;
+      const start = (forward ? dragging.ocr.span : target).firstChild;
+      const end = (forward ? target : dragging.ocr.span).firstChild;
       if (!start || !end) return;
       event.preventDefault();
-      window.getSelection().setBaseAndExtent(start, 0, end, end.nodeValue?.length ?? 0);
+      window.getSelection().setBaseAndExtent(
+        start, forward ? dragging.ocr.offset : offset,
+        end, forward ? offset : dragging.ocr.offset,
+      );
       return;
     }
 
@@ -321,7 +369,35 @@ export function wireTextSelection(root) {
     }
   };
 
+  /*
+   * A recognised word takes its selection from the handlers below, and the
+   * browser's own would overwrite it — its caret lands at the start of the
+   * stretched box wherever the press was. Cancelling mousedown keeps the
+   * browser out of it while leaving double-click (detail 2) alone, which is
+   * still the best way to take a whole word.
+   */
+  const onMouseDown = (event) => {
+    if (event.button !== 0 || event.detail >= 2) return;
+    if (event.target.closest?.('.ocrword')) event.preventDefault();
+  };
+
+  /*
+   * Double-click takes the whole recognised word. Done here rather than left to
+   * the browser because the press that starts it is cancelled above, and the
+   * browser's word selection would otherwise never run over these boxes.
+   */
+  const onDoubleClick = (event) => {
+    const word = event.target.closest?.('.ocrword');
+    if (!word) return;
+    const node = word.firstChild;
+    if (!node) return;
+    event.preventDefault();
+    window.getSelection().setBaseAndExtent(node, 0, node, node.nodeValue?.length ?? 0);
+  };
+
   root.addEventListener('pointerdown', onPointerDown);
+  root.addEventListener('mousedown', onMouseDown);
+  root.addEventListener('dblclick', onDoubleClick);
   document.addEventListener('pointermove', onPointerMove);
   document.addEventListener('pointerup', onPointerUp);
   document.addEventListener('pointercancel', onPointerUp);
@@ -329,6 +405,8 @@ export function wireTextSelection(root) {
 
   return () => {
     root.removeEventListener('pointerdown', onPointerDown);
+    root.removeEventListener('mousedown', onMouseDown);
+    root.removeEventListener('dblclick', onDoubleClick);
     document.removeEventListener('pointermove', onPointerMove);
     document.removeEventListener('pointerup', onPointerUp);
     document.removeEventListener('pointercancel', onPointerUp);

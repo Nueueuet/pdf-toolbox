@@ -108,7 +108,7 @@ const server = http.createServer((req, res) => {
     await page.evaluate(() => {
       const ws = window.pdfToolbox.ws;
       ws.pages[0].meta.ocrScan = 'partial';
-      ws.pages[0].ocr = { words: [
+      ws.pages[0].ocr = { at: Date.now(), words: [
         { text: 'Hallo Welt', x: .52, y: .5, w: .3, h: .05 },
       ], regions: [], verdict: 'partial' };
       ws.emit('ocr');
@@ -156,17 +156,27 @@ const server = http.createServer((req, res) => {
     await page.evaluate(() => { window.pdfToolbox.viewer.setTextSources({ ocr: false }); window.pdfToolbox.viewer.setTextSources({ ocr: true }); });
     await page.waitForTimeout(200);
 
-    // A drag over the first recognised word must not take the whole line.
+    // A recognised word has to be markable character by character, not only as
+    // a whole word or a line.
     const first = page.locator('.viewer__page .ocrtextlayer span').first();
     const box = await first.boundingBox();
     await page.mouse.move(box.x + box.width * 0.2, box.y + box.height / 2);
     await page.mouse.down();
     await page.mouse.move(box.x + box.width * 0.9, box.y + box.height / 2, { steps: 6 });
     await page.mouse.up();
+    await page.waitForTimeout(200);
     const selected = await page.evaluate(() => window.getSelection().toString());
-    if (!selected.startsWith('Hallo')) throw new Error(`Selecting the first word gave ${JSON.stringify(selected)}`);
-    if (selected.includes('Welt')) throw new Error(`Selecting one word took the whole line: ${JSON.stringify(selected)}`);
-    result.push('A recognised line is marked word by word, not as a whole line');
+    const piece = selected.trim();
+    if (piece.includes('Welt')) throw new Error(`Selecting part of a word took the line: ${JSON.stringify(selected)}`);
+    if (!'Hallo'.includes(piece) || piece.length === 0) throw new Error(`Selecting part of a word gave ${JSON.stringify(selected)}`);
+    if (piece.length >= 'Hallo'.length) throw new Error(`The whole word was taken where part was asked for: ${JSON.stringify(selected)}`);
+
+    // Double-click still takes the whole word.
+    await page.mouse.dblclick(box.x + box.width * 0.5, box.y + box.height / 2);
+    await page.waitForTimeout(200);
+    const word = await page.evaluate(() => window.getSelection().toString());
+    if (word.trim() !== 'Hallo') throw new Error(`Double-click gave ${JSON.stringify(word)}`);
+    result.push('A recognised word is marked character by character; double-click takes the word');
 
     // The OCR tool must not call a page with some text "no selectable text".
     await page.evaluate(() => window.pdfToolbox.selectTool('ocr'));

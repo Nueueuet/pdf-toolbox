@@ -114,13 +114,23 @@ class App {
     this.wireKeys();
 
     this.guardAgainstReload();
-    this.ws.on('pages', (event) => this.onPagesChanged(event.detail));
+    this.ws.on('pages', (event) => {
+      // A different document has different text; the OCR stamp is not comparable.
+      this.ocrStamp = null;
+      this.onPagesChanged(event.detail);
+    });
     // Recognition changes only the badges and the overlay, so it repaints the
     // grid without going through the full page-change path.
+    // Recognition changes what a page's text layer holds, so the surfaces are
+    // rebuilt when it does. Scanning a document to see what needs recognising
+    // does not — it only fills in badges — and rebuilding 91 pages for that
+    // threw the text layer away under the reader's hands.
     this.ws.on('ocr', () => {
-      // Recognised words join the page's selectable text, so both surfaces have
-      // to rebuild — otherwise OCR finishes and the page still cannot be
-      // selected from until something else happens to redraw it.
+      const stamp = this.ws.pages
+        .map((page) => (page.ocr ? `${page.ocr.at ?? 0}/${page.ocr.words?.length ?? 0}` : '0'))
+        .join(',');
+      if (stamp === this.ocrStamp) return;
+      this.ocrStamp = stamp;
       if (this.mode === 'grid') this.grid.render();
       else this.viewer.rebind(this.currentPage());
     });
@@ -1310,7 +1320,10 @@ class App {
     this.ocrScanRunning = true;
     try {
       const { scanPages } = await import('./tools/ocr.js');
-      await scanPages(this.ws, [...this.ws.pages], () => this.ws.emit('ocr'));
+      await scanPages(this.ws, [...this.ws.pages]);
+      // Once, at the end: the badges are all that changed, and an event per
+      // page would rebuild the viewer once per page for nothing.
+      this.ws.emit('ocr');
     } catch (err) {
       console.error('ocr scan failed', err);
     } finally {
