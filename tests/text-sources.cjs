@@ -70,7 +70,10 @@ const server = http.createServer((req, res) => {
     await page.mouse.up();
     const originalText = await page.evaluate(() => window.getSelection().toString());
     if (!originalText.includes('Original')) throw new Error(`Selecting the original text gave ${JSON.stringify(originalText)}`);
-    result.push('The PDF’s own text can be selected and copied from the start');
+    if (await page.evaluate(() => document.querySelectorAll('.viewer__page .selmark').length) === 0) {
+      throw new Error('The selection is not drawn over the page');
+    }
+    result.push('The PDF’s own text can be selected and copied from the start, and the selection is shown');
 
     await page.evaluate(() => window.pdfToolbox.selectTool('viewer'));
     const pdfBox = page.locator('#panelBody label.check').filter({ hasText: 'PDF’s own text' }).locator('input');
@@ -135,6 +138,23 @@ const server = http.createServer((req, res) => {
     if (state.pdfHidden || state.ocrHidden) throw new Error(`A text layer is hidden when it should not be: ${JSON.stringify(state)}`);
     if (state.pdfShown || !state.ocrShown) throw new Error(`The switches do not mark one without the other: ${JSON.stringify(state)}`);
     result.push('Either kind of text can be marked without the other');
+
+    // With both kinds marked, the one switched on last is the one a drag marks.
+    await page.evaluate(() => window.pdfToolbox.viewer.setTextSources({ pdf: true }));
+    await page.waitForTimeout(200);
+    const pdfSpot = await page.locator(pdfSpans).first().boundingBox();
+    await page.mouse.move(pdfSpot.x + 2, pdfSpot.y + pdfSpot.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(pdfSpot.x + pdfSpot.width - 2, pdfSpot.y + pdfSpot.height / 2, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    const pdfDrag = await page.evaluate(() => window.getSelection().toString());
+    if (!pdfDrag.includes('Original') || pdfDrag.includes('Hallo')) throw new Error(`Switching the PDF text on last did not make it the one marked: ${JSON.stringify(pdfDrag)}`);
+    result.push('With both kinds marked, the one switched on last is the one a drag marks');
+
+    // And the other way round: recognised text switched on last takes the drag.
+    await page.evaluate(() => { window.pdfToolbox.viewer.setTextSources({ ocr: false }); window.pdfToolbox.viewer.setTextSources({ ocr: true }); });
+    await page.waitForTimeout(200);
 
     // A drag over the first recognised word must not take the whole line.
     const first = page.locator('.viewer__page .ocrtextlayer span').first();

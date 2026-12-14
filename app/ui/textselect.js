@@ -192,8 +192,14 @@ function paintSelection() {
 
     const pieces = [];
     for (const span of layer.querySelectorAll('span')) {
-      // shortcut: a run set at an angle gets no bar (its box is not its shape); draw quads if watermarks need marking.
-      if (!span.firstChild || isTurned(span) || !range.intersectsNode(span)) continue;
+      /*
+       * Turned runs are drawn too: on a page carrying /Rotate 270 pdf.js turns
+       * every word by a quarter, and skipping those left a page whose text could
+       * be selected and copied but never showed a selection. The bar comes from
+       * the range's own rectangle, which is upright however the word is set;
+       * only looking for the nearest word has to leave turned runs aside.
+       */
+      if (!span.firstChild || !range.intersectsNode(span)) continue;
       part.selectNodeContents(span);
       const fromStart = range.compareBoundaryPoints(Range.START_TO_START, part) <= 0;
       const toEnd = range.compareBoundaryPoints(Range.END_TO_END, part) >= 0;

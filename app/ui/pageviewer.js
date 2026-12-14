@@ -267,6 +267,8 @@ export class PageViewer {
      * screen looks like a switch that does nothing.
      */
     this.textSources = { pdf: false, ocr: false };
+    /** Which kind takes the pointer when both are marked: the one switched on last. */
+    this.textActive = 'pdf';
 
     this.scroller = h('div.viewer__scroll', { tabindex: '0', 'aria-label': 'PDF document' });
     this.pages = h('div.viewer__pages');
@@ -1506,6 +1508,10 @@ export class PageViewer {
   showTextSources(frame = null) {
     const showPdf = this.textSources?.pdf === true;
     const showOcr = this.textSources?.ocr === true;
+    // With both marked, one of them has to take the drag, or a selection would
+    // start in whichever layer happened to be on top rather than in the text
+    // being looked at. The one switched on last is the one that is marked.
+    const active = showOcr && this.textActive === 'ocr' ? 'ocr' : 'pdf';
     const frames = frame ? [frame] : this.frames.values();
     for (const target of frames) {
       const pdfLayer = target.querySelector('.textlayer:not(.ocrtextlayer)');
@@ -1514,19 +1520,26 @@ export class PageViewer {
       if (pdfLayer) {
         pdfLayer.hidden = false;
         pdfLayer.classList.toggle('is-shown', showPdf);
+        pdfLayer.style.pointerEvents = active === 'pdf' ? '' : 'none';
       }
       // Recognised words are only there once OCR has run, so they are hidden
       // until they are asked for.
       if (ocrLayer) {
         ocrLayer.hidden = !showOcr;
         ocrLayer.classList.toggle('is-shown', showOcr);
+        ocrLayer.style.pointerEvents = active === 'ocr' ? '' : 'none';
       }
     }
   }
 
   /** @param {{pdf?: boolean, ocr?: boolean}} next */
   setTextSources(next = {}) {
-    this.textSources = { ...(this.textSources ?? { pdf: true, ocr: false }), ...next };
+    const before = this.textSources ?? { pdf: false, ocr: false };
+    this.textSources = { ...before, ...next };
+    // Whatever was switched on last is the text being looked at, so that is
+    // the one a drag marks.
+    if (next.pdf === true && before.pdf !== true) this.textActive = 'pdf';
+    if (next.ocr === true && before.ocr !== true) this.textActive = 'ocr';
     this.showTextSources();
     this.handlers.onTextSources?.(this.textSources);
   }

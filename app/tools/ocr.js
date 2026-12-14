@@ -84,6 +84,7 @@ const ocr = {
     const resultNote = h('p.hint');
     const syncResult = () => {
       const hasOcr = ctx.ws.pages.some((page) => page.ocr?.words?.length);
+      showPdfText.checked = view.textSources?.pdf === true;
       showOcrText.querySelector('input').disabled = !hasOcr;
       inspect.querySelector('input').disabled = !hasOcr;
       showOcrText.checked = hasOcr && view.textSources?.ocr === true;
